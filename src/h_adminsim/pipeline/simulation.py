@@ -556,9 +556,10 @@ class Simulator:
             resume (bool, optional): Whether to resume a previous simulation if result files exist. Defaults to False.
             verbose (bool, optional): Whether to print detailed logs during task execution. Defaults to False.
             on_patient (Optional[Callable[[dict], None]], optional): Called after each patient with the progress:
-                ``{'hospital', 'hospital_index', 'hospitals', 'done', 'total', 'visit_type'}`` (`done` and `total`
-                count this hospital's patients, follow-ups included; `total` is the plan, a follow-up whose first
-                visit never happens is not simulated). Defaults to None.
+                ``{'hospital', 'hospital_index', 'hospitals', 'done', 'total', 'visit_type', 'simulated'}`` (`done`
+                and `total` count this hospital's patients, follow-ups included; `total` is the plan, a follow-up
+                whose first visit never happens is not simulated; `simulated` is False when no task ran for the
+                patient, e.g. one a resumed run already did). Defaults to None.
         """
         # Initialize environment
         self._env_setup(self.random_seed, resume)
@@ -629,6 +630,7 @@ class Simulator:
                         if 'follow_up_visit_scheduling' in self.task:
                             task_queue.append(self.task['follow_up_visit_scheduling'])
 
+                    simulated = False
                     for task in task_queue:
                         if task.name in done_patients and gt['patient'] in done_patients[task.name]:
                             continue
@@ -640,6 +642,7 @@ class Simulator:
 
                         # Simulation results
                         result = task((gt, test_data), agent_simulation_data, agent_results, environment, verbose)
+                        simulated = True
 
                         # Append a single result
                         agent_results.setdefault(task.name, init_result_dict())
@@ -651,7 +654,7 @@ class Simulator:
                     if on_patient is not None:
                         on_patient({'hospital': basename, 'hospital_index': hospital_index,
                                     'hospitals': len(agent_simulation_data_files), 'done': index, 'total': total,
-                                    'visit_type': test_data['visit_type']})
+                                    'visit_type': test_data['visit_type'], 'simulated': simulated})
 
                 # Logging the results
                 Simulator._record_virtual_first_visits(agent_results, environment)
