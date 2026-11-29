@@ -1,29 +1,21 @@
-"""
-Per-run follow-up analysis: one run's results in a form that runs on the same dataset are compared by (e.g. the
-dashboard's results step). Values that need several runs are left to the comparison, which has every run's analysis:
-device ΔU against a baseline run, where to cut the U curves, and the dates over in every run.
-"""
 import os
 import math
-from collections import Counter, defaultdict
+import numpy as np
 from decimal import Decimal, getcontext
+from collections import Counter, defaultdict
 from typing import Iterable, Iterator, Optional
 
-import numpy as np
-
-from h_adminsim.policy.builtin.capacity_protection import CapacityProtectionPolicy
 from h_adminsim.tools.evaluator import FollowUpVisitEvaluator
 from h_adminsim.tools.negotiation_metrics import frontload_pairs
-from h_adminsim.utils.common_utils import compare_iso_time, encode_non_finite, get_iso_time, str_to_datetime
-from h_adminsim.utils.filesys_utils import get_files, json_load
+from h_adminsim.policy.builtin.capacity_protection import CapacityProtectionPolicy
 from h_adminsim.utils.policy_utils import run_policy_summary
+from h_adminsim.utils.filesys_utils import get_files, json_load
+from h_adminsim.utils.common_utils import compare_iso_time, encode_non_finite, get_iso_time, str_to_datetime
+from h_adminsim.registry.analysis import ANALYSIS_VERSION, ANALYSIS_RESERVED_RATIOS
 
-ANALYSIS_VERSION = 1
 # Protection window a run without capacity protection is measured over (the built-in policy's defaults)
 DEFAULT_WINDOW = {'horizon_days': CapacityProtectionPolicy.horizon_days,
                   'release_hours': CapacityProtectionPolicy.release_hours}
-# Ratios the reserved slice is measured at, so a run without protection can stand in for a protected one's baseline
-RESERVED_RATIOS = (0.1, 0.2, 0.3, 0.4)
 
 
 
@@ -45,6 +37,7 @@ def segment_range(interval: list, start_hour: float, time_unit: float, nseg: int
     a = max(0, math.floor((float(interval[0]) - start_hour) / time_unit + 1e-9))
     b = min(nseg, math.ceil((float(interval[1]) - start_hour) / time_unit - 1e-9))
     return range(a, b)
+
 
 
 def calendar_axis(sources: Iterable[dict], start_hour: float, end_hour: float, time_unit: float) -> dict:
@@ -84,6 +77,7 @@ def calendar_axis(sources: Iterable[dict], start_hour: float, end_hour: float, t
             acc += nseg
         axis[device] = (offset, set(range(acc)), booked0)
     return axis
+
 
 
 def replay_bookings(preds: Iterable[dict],
@@ -150,6 +144,7 @@ def replay_bookings(preds: Iterable[dict],
         yield fp, freed, added
 
 
+
 def frontload_score(slots: np.ndarray) -> Optional[float]:
     """
     Mann-Whitney front-loading of a 0/1 slot array (1 = booked): the share of (booked, free) pairs with the booking
@@ -167,6 +162,7 @@ def frontload_score(slots: np.ndarray) -> Optional[float]:
         return None
     before = np.cumsum(slots)                # booked slots at or before each index
     return float(before[slots == 0].sum()) / (nb * nf)
+
 
 
 def frontload_curve(preds: Iterable[dict], sources: Iterable[dict], start_hour: float, end_hour: float,
@@ -214,6 +210,7 @@ def frontload_curve(preds: Iterable[dict], sources: Iterable[dict], start_hour: 
             if not compare_iso_time(calendar_start, booked_at):
                 clock_cross = len(ys) - 1
     return {'y': ys, 'clock_cross': clock_cross}
+
 
 
 def device_frontload(preds: list[dict], source: dict, start_hour: float, end_hour: float, time_unit: float) -> dict:
@@ -272,6 +269,7 @@ def device_frontload(preds: list[dict], source: dict, start_hour: float, end_hou
     return out
 
 
+
 def _date_capacity(source: dict, start_hour: float, end_hour: float) -> tuple[dict, dict]:
     """
     Working and fixed (pre-booked) hours per (test, date) of the open devices: a device closed all day adds none.
@@ -296,6 +294,7 @@ def _date_capacity(source: dict, start_hour: float, end_hour: float) -> tuple[di
                     work[(t['code'], date)] += day
                     fixed[(t['code'], date)] += busy
     return work, fixed
+
 
 
 def _reserved_fill(items: dict, work: dict, fixed: dict, opening: dict, ratio: float, window: dict,
@@ -334,6 +333,7 @@ def _reserved_fill(items: dict, work: dict, fixed: dict, opening: dict, ratio: f
                 out[date][f'{urgency}|{phase}'] += inside
             level += hours
     return {d: {k: round(float(v), 2) for k, v in cats.items()} for d, cats in out.items()}
+
 
 
 def _hospital_analysis(result_file: str, source: dict, evaluator: FollowUpVisitEvaluator, window: dict,
@@ -408,13 +408,14 @@ def _hospital_analysis(result_file: str, source: dict, evaluator: FollowUpVisitE
     }
 
 
+
 def analyze_follow_up_run(result_dir: str, agent_data_dir: str) -> dict:
     """
     Analyze one follow-up run, per hospital: negotiation, access by urgency, capacity per test date, the reserved
     slice and device front-loading.
 
     A run without capacity protection is measured over the built-in protection's default window, and its reserved
-    slice at `RESERVED_RATIOS`, so it can serve as a protected run's baseline.
+    slice at `ANALYSIS_RESERVED_RATIOS`, so it can serve as a protected run's baseline.
 
     Args:
         result_dir (str): The run's results directory (`<hospital>_agent_result.json` files and `_metadata`).
@@ -439,7 +440,7 @@ def analyze_follow_up_run(result_dir: str, agent_data_dir: str) -> dict:
     summary = run_policy_summary(json_load(files[0]).get('_metadata') or {}, where=result_dir)
     protection = summary['capacity_protection']
     window = {k: float((protection or {}).get(k, DEFAULT_WINDOW[k])) for k in DEFAULT_WINDOW}
-    ratios = sorted(set(RESERVED_RATIOS) | ({float(protection['ratio'])} if protection and protection.get('ratio') else set()))
+    ratios = sorted(set(ANALYSIS_RESERVED_RATIOS) | ({float(protection['ratio'])} if protection and protection.get('ratio') else set()))
 
     hospitals = []
     for file in files:
