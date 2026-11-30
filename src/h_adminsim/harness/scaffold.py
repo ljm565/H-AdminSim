@@ -9,6 +9,7 @@ from h_adminsim.registry.harness import (
     HARNESS_POLICY_TEMPLATE,
     HARNESS_HOOK_TEMPLATES,
     HARNESS_METRIC_TEMPLATE,
+    HARNESS_EVALUATION_TEMPLATE,
 )
 from h_adminsim.registry.policy import (
     POLICY_HOOKS,
@@ -111,7 +112,7 @@ def _config(kind: str, name: str, file_name: str, class_name: str, params: dict)
     A policy config YAML with one entry.
 
     Args:
-        kind (str): ``'policies'`` or ``'metrics'``.
+        kind (str): ``'policies'``, ``'metrics'`` or ``'evaluations'``.
         name (str): The entry id.
         file_name (str): The Python file of the class.
         class_name (str): The class name.
@@ -205,3 +206,35 @@ def metric_template(class_name: str,
         typing_imports='ClassVar, Optional', class_name=class_name, name=repr(name), **_class_parts(requires, params),
     )
     return {'file_name': file_name, 'code': code, 'config': _config('metrics', name, file_name, class_name, params)}
+
+
+
+def evaluation_template(class_name: str,
+                        name: Optional[str] = None,
+                        params: Optional[dict] = None,
+                        file_name: Optional[str] = None) -> dict:
+    """
+    A user-defined evaluation skeleton (`Evaluation`, turning one finished run into results) and the policy config that
+    lists it under ``evaluations:``. Listed with a policy, it evaluates every run of that policy; alone, it evaluates
+    runs already made.
+
+    Args:
+        class_name (str): The evaluation class name (e.g. ``'UrgentWaitCheck'``).
+        name (Optional[str], optional): The evaluation id (its key in the results). Defaults to the snake-case class
+                                        name.
+        params (Optional[dict], optional): Parameters with their default values (bool, int, float or str). Defaults to
+                                           None.
+        file_name (Optional[str], optional): The Python file name used in the config's source. Defaults to
+                                             ``<name>_evaluation.py``.
+
+    Returns:
+        dict: ``{'file_name', 'code', 'config'}`` (the Python source and the config YAML text).
+    """
+    name = name or _snake_case(class_name)
+    params = dict(params or {})
+    _check_names(class_name, name, [], params)
+    file_name = file_name or f"{name}_evaluation.py"
+    code = Template(_template(HARNESS_EVALUATION_TEMPLATE)).substitute(
+        class_name=class_name, name=repr(name), **_class_parts([], params),
+    )
+    return {'file_name': file_name, 'code': code, 'config': _config('evaluations', name, file_name, class_name, params)}

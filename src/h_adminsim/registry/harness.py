@@ -89,9 +89,9 @@ HARNESS_SERVER_DESCRIPTION = """Tools to write follow-up scheduling policies for
 
 Workflow: (1) read `get_policy_api` once before writing any policy; (2) check with `describe_data` that the data holds
 what the policy needs, and look at `list_policies` / `read_policy` for existing policies; (3) start from
-`make_policy_template` (and `make_metric_template` for a new metric); (4) write the code and `save_policy` it, which also validates
-it; (5) fix every error the report lists and save again with overwrite=true until `ok` is true; (6) check the combined
-policies with `validate_policy_config`. Never resolve a conflict between policies on your own: describe it and let the
+`make_policy_template` (and `make_metric_template` for a new metric, `make_evaluation_template` for an evaluation of the
+runs); (4) write the code and `save_policy` it, which also validates it; (5) fix every error the report lists and save
+again with overwrite=true until `ok` is true; (6) check the combined policies with `validate_policy_config`. Never resolve a conflict between policies on your own: describe it and let the
 user choose."""
 HARNESS_TOOL_DESCRIPTIONS = {
     'get_policy_api': 'The policy API reference (rules, hooks, contexts, Decision, requires, config format, examples). Read it before writing a policy.',
@@ -100,6 +100,7 @@ HARNESS_TOOL_DESCRIPTIONS = {
     'read_policy': 'The content of a policy file, policy config or text file (e.g. a bundled negotiation prompt).',
     'make_policy_template': 'A runnable policy skeleton (Python code with TODOs) and the policy config that loads it.',
     'make_metric_template': "A user-defined metric skeleton (a `Metric` computing one value per negotiation from the review context, in its own `<name>_metric.py`) and the config listing it under `metrics:`. Use it when no built-in metric measures what a rule needs; save it with the policy that reads it in one `save_policy` call and one config.",
+    'make_evaluation_template': "A user-defined evaluation skeleton (an `Evaluation` turning one finished run into results, in its own `<name>_evaluation.py`) and the config listing it under `evaluations:`. Use it to check whether a policy reached its goal or what it cost, after the simulation; save it with the policy (same config) so every run of the policy is evaluated, or alone in a config of its own to evaluate runs already made. Its result is shown on the results dashboard: return numbers, {label: number}, lists of numbers or lists of records (see `Evaluation` in `get_policy_api`).",
     'save_policy': "Save files to this chat's folder in one go and validate them together: the policy's and metrics' Python files (one class kind per file) and text assets such as a negotiation prompt (.txt, declared under the config's `assets:` and passed as `asset:<id>`), with the one config that loads them all. Fix every error in the report and save again with overwrite=true until `ok` is true. Replace a file you did not save in this conversation only after the user agreed; the previous version is kept in `.backup/`.",
     'validate_policy': 'Validate one policy file: syntax, class contract, parameters, purity, and a smoke test of its hooks on sample patients.',
     'validate_policy_config': 'Validate policy configs loaded together in priority order (as a simulation run would) and smoke-test the combined policies.',
@@ -111,3 +112,4 @@ HARNESS_TEMPLATE_DIR = 'templates'
 HARNESS_POLICY_TEMPLATE = 'policy.txt'
 HARNESS_HOOK_TEMPLATES = {'restrict': 'restrict_hook.txt', 'review': 'review_hook.txt'}
 HARNESS_METRIC_TEMPLATE = 'metric.txt'
+HARNESS_EVALUATION_TEMPLATE = 'evaluation.txt'

@@ -1,0 +1,30 @@
+from dataclasses import dataclass
+from typing import ClassVar
+
+from h_adminsim.policy import Evaluation, RunData
+
+
+
+@dataclass
+class $class_name(Evaluation):
+    """
+    TODO: What the evaluation checks (whether the policy reached its goal, or what it cost), in one or two sentences.$fields_doc
+    """
+    name: ClassVar[str] = $name$fields
+
+
+    def evaluate(self, run: RunData) -> dict:
+        """
+        Evaluate one finished run.
+
+        Args:
+            run (RunData): The run: `run.bookings` (each booking's patient, urgency, preference, booked tests and
+                `negotiation_metrics`), `run.patients` (patient records by name), `run.records` and `run.metadata`.
+
+        Returns:
+            dict: JSON-serializable results, in the result format of `Evaluation` (numbers, {label: number},
+                  lists of numbers, lists of records; None for what cannot be computed, e.g. a group without bookings).
+        """
+        bookings = run.bookings
+        # TODO: compute what the evaluation checks from the bookings (and run.patients.get(b['patient']))
+        return {'bookings': len(bookings)}

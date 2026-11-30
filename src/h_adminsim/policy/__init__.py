@@ -9,7 +9,7 @@ from h_adminsim.registry.policy import (
 from .context import RestrictContext, ReviewContext, PatientView, MetricView
 from .stack import PolicyStack
 from .metric import Metric
-from .evaluation import Evaluation, RunData, run_evaluations
+from .evaluation import Evaluation, RunData, run_evaluations, evaluation_value_kind
 from .registry import (
     register_policy,
     register_metric,
@@ -54,7 +54,7 @@ __all__ = [
     # Config loading
     'build_policy', 'build_metric', 'build_evaluation', 'default_policies',
     'load_policy_config', 'snapshot_policy_config', 'pin_policy_config',
-    'run_evaluations',
+    'run_evaluations', 'evaluation_value_kind',
     # Built-in policies
     'ResultGainPolicy', 'CapacityProtectionPolicy',
 ]

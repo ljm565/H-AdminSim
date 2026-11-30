@@ -39,3 +39,9 @@ POLICY_PATIENT_SYMPTOM_FIELDS = {'urgency': 'urgency', 'disease': 'disease', 'sy
 
 # Values a user-defined metric may produce (stored in the booking's `negotiation_metrics` record and the result JSON)
 POLICY_METRIC_VALUE_TYPES = (bool, int, float, str, type(None))
+
+# Key of an evaluation result mapping result keys to their units (keys starting with '_' are not results)
+POLICY_EVALUATION_UNITS_KEY = '_units'
+
+# How a value of an evaluation result is shown (see `evaluation_value_kind`)
+POLICY_EVALUATION_VALUE_KINDS = ('number', 'text', 'categories', 'distribution', 'records', 'other')

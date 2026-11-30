@@ -2,25 +2,36 @@ import os
 import ast
 import json
 import inspect
+import math
 import traceback
 from collections import Counter
 from dataclasses import replace
+from datetime import timedelta
 from typing import Callable, Iterable, Optional, Union
 
 import h_adminsim
 from h_adminsim.registry.errors import PolicyError, PolicyCompositionError, PolicyRequirementError
 from h_adminsim.registry.harness import HARNESS_MAX_PATIENT_VARIANTS
-from h_adminsim.registry.policy import POLICY_HOOKS, POLICY_FILE_PREFIX, POLICY_REQUIRES_METRIC_PREFIX, POLICY_ASSET_PREFIX
+from h_adminsim.registry.policy import (
+    POLICY_HOOKS,
+    POLICY_FILE_PREFIX,
+    POLICY_REQUIRES_METRIC_PREFIX,
+    POLICY_ASSET_PREFIX,
+    POLICY_EVALUATION_UNITS_KEY,
+    POLICY_RESERVED_RECORD_KEYS,
+)
 from h_adminsim.policy.base import Policy, Decision
 from h_adminsim.policy.builder import build_policy, load_policy_config
 from h_adminsim.policy.context import ReviewContext
 from h_adminsim.policy.stack import PolicyStack
+from h_adminsim.policy.evaluation import RunData, capacity_table, evaluation_value_kind
 from h_adminsim.harness.report import Report, plain_text, summarize_values
 from h_adminsim.harness.prompts import check_negotiation_prompt
 from h_adminsim.harness.code_check import check_code, config_code_issues
 from h_adminsim.harness.samples import sample_contexts, agent_data_digest
+from h_adminsim.utils.common_utils import str_to_datetime
 from h_adminsim.utils.filesys_utils import get_files, json_load
-from h_adminsim.utils.policy_utils import followup_patient_records, available_patient_fields
+from h_adminsim.utils.policy_utils import followup_patient_records, available_patient_fields, thaw
 
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(h_adminsim.__file__))
 
@@ -157,7 +168,7 @@ def _static_checks(tree: ast.Module, path: str, report: Report) -> None:
 
 def _source_files(stack: PolicyStack) -> dict:
     """
-    Source file of every policy and metric of a stack.
+    Source file of every policy, metric and evaluation of a stack.
 
     Args:
         stack (PolicyStack): The policies.
@@ -166,7 +177,7 @@ def _source_files(stack: PolicyStack) -> dict:
         dict: ``{absolute path: id}``.
     """
     files = {}
-    for obj in stack.policies + stack.metrics:
+    for obj in stack.policies + stack.metrics + stack.evaluations:
         if obj.source and obj.source.startswith(POLICY_FILE_PREFIX):
             path = obj.source[len(POLICY_FILE_PREFIX):].rpartition(':')[0]
         else:
@@ -484,6 +495,260 @@ def _smoke(stack: PolicyStack, report: Report, review_ctxs: list, restrict_ctxs:
 
 
 
+def _sample_booking(ctx: ReviewContext, custom: dict, decision: Decision, outcome: str, restrictions: dict,
+                    protected: bool, time: dict) -> dict:
+    """
+    A follow-up booking as the simulator records it, made from one review sample and the stack's decision on it.
+
+    Args:
+        ctx (ReviewContext): The review sample.
+        custom (dict): The user metrics computed on it.
+        decision (Decision): The stack's decision.
+        outcome (str): The negotiation outcome to record (``'none'``, ``'auto'``, ``'accepted'`` or ``'kept'``); the
+                       hospital schedule is booked on ``'auto'`` / ``'accepted'``, the preferred one otherwise.
+        restrictions (dict): ``{restrict policy id: [[test_code, date], ...]}`` for the booking's tests.
+        protected (bool): Whether the run has `restrict` policies (a ``capacity_protection`` record is written).
+        time (dict): The operating window (``start_hour``, ``time_unit``).
+
+    Returns:
+        dict: The booking.
+    """
+    patient = ctx.patient.to_dict()
+    schedules = thaw(ctx.schedules)
+    booked = (schedules.get('hospital') if outcome in ('auto', 'accepted') else schedules.get('preferred')) or {}
+    tests = [{**{k: v for k, v in t.items() if k not in ('start', 'end')}, 'schedule': [t.get('start'), t.get('end')],
+              'status': 'scheduled'} for t in booked.get('test_schedule') or []]
+    ready = booked.get('all_results_ready_at')
+    visit = (str_to_datetime(ready) + timedelta(days=1)).date().isoformat() if ready else None
+    department = patient.get('department')
+    metrics = {**ctx.metrics.to_dict(), '_P': schedules.get('preferred'), '_T': schedules.get('hospital'), **custom,
+               'ti': None, **decision.record, 'negotiation_action': decision.action,
+               'do_negotiate': decision.do_negotiate, 'decided_by': decision.decided_by,
+               'negotiation_outcome': outcome, 'negotiation_rounds': 1 if outcome in ('accepted', 'kept') else 0}
+    return {
+        'visit_type': 'follow_up_visit',
+        'patient': patient.get('patient'),
+        'attending_physician': patient.get('attending_physician'),
+        'department': department[0] if isinstance(department, list) and department else department,
+        'date': visit,
+        'schedule': [time['start_hour'], time['start_hour'] + time['time_unit']] if visit else None,
+        'preference': ctx.preference,
+        'urgency': patient.get('urgency'),
+        'unavailable': patient.get('unavailable'),
+        'test': tests,
+        'idle_waiting_time': booked.get('idle_waiting_time'),
+        'negotiation_metrics': metrics,
+        'capacity_protection': {'blocked': sorted({tuple(p) for pairs in restrictions.values() for p in pairs}),
+                                'unprotected': None} if protected else None,
+        'restrictions': restrictions,
+        'status': 'scheduled',
+    }
+
+
+
+def _sample_run(stack: PolicyStack, review_ctxs: list, restrict_ctxs: list, records: list, time: dict,
+                capacity: dict) -> RunData:
+    """
+    A synthetic finished run for smoke-testing evaluations: one booking per review sample, booked as the stack decides
+    (`keep` books the preferred schedule, `auto` the hospital one, `negotiate` alternates an accepted and a kept
+    negotiation), with the restrictions the `restrict` policies place on its tests. Samples whose hooks fail are left
+    out (the hook smoke test reports them).
+
+    Args:
+        stack (PolicyStack): The policies, metrics and evaluations.
+        review_ctxs (list): Review sample contexts.
+        restrict_ctxs (list): Restrict sample contexts (cycled over the bookings).
+        records (list): Agent-data patient records (`RunData.patients`).
+        time (dict): The operating window (``start_hour``, ``end_hour``, ``time_unit``).
+        capacity (dict): The test capacity (`RunData.capacity`).
+
+    Returns:
+        RunData: The run.
+    """
+    run_records, negotiations = [], 0
+    for i, ctx in enumerate(review_ctxs):
+        try:
+            custom = stack.compute_metrics(ctx)
+            decision = stack.review(replace(ctx, metrics={**ctx.metrics.to_dict(), **custom}) if custom else ctx)
+        except Exception:
+            continue
+        if decision.action == 'negotiate':
+            outcome = 'accepted' if negotiations % 2 == 0 else 'kept'
+            negotiations += 1
+        else:
+            outcome = 'auto' if decision.action == 'auto' else 'none'
+        restrictions = {}
+        if stack.restrictors and restrict_ctxs:
+            codes = {t['code'] for t in (ctx.schedules.get('preferred') or {}).get('test_schedule') or []}
+            try:
+                blocked = stack.restrict_by_policy(replace(restrict_ctxs[i % len(restrict_ctxs)], patient=ctx.patient.to_dict()))
+            except Exception:
+                blocked = {}
+            restrictions = {pid: sorted([c, d] for c, d in pairs if c in codes) for pid, pairs in blocked.items()}
+        booking = _sample_booking(ctx, custom, decision, outcome, restrictions, bool(stack.restrictors), time)
+        run_records.append({'gt': ctx.patient.to_dict(), 'pred': booking, 'status': True, 'status_code': 'pass'})
+    metadata = {**time, 'policies': stack.describe(), 'metrics': stack.describe_metrics(),
+                'evaluations': stack.describe_evaluations()}
+    return RunData(path='<smoke-test run>', result_file='<smoke-test run>', metadata=metadata, records=run_records,
+                   patients={r.get('patient'): r for r in records}, capacity=capacity)
+
+
+
+def _baseline_run(run: RunData, stack: PolicyStack) -> RunData:
+    """
+    The synthetic run as a run of other policies would record it: the same bookings without the stack's user metrics,
+    decision records, decisions and restrictions, and metadata without its policies, metrics and evaluations.
+
+    Args:
+        run (RunData): The synthetic run (`_sample_run`).
+        stack (PolicyStack): Its policies and metrics.
+
+    Returns:
+        RunData: The run.
+    """
+    own = {m.id for m in stack.metrics}
+    records = []
+    for r in run.records:
+        metrics = r['pred']['negotiation_metrics']
+        kept = {k: v for k, v in metrics.items() if k in POLICY_RESERVED_RECORD_KEYS and k not in own}
+        kept.update({'ti': None, 'negotiation_action': 'keep', 'do_negotiate': False, 'decided_by': None,
+                     'negotiation_outcome': 'none', 'negotiation_rounds': 0})
+        records.append({**r, 'pred': {**r['pred'], 'negotiation_metrics': kept, 'restrictions': {}, 'capacity_protection': None}})
+    metadata = {**run.metadata, 'policies': [], 'metrics': [], 'evaluations': []}
+    return replace(run, records=records, metadata=metadata)
+
+
+
+def _non_finite(value) -> bool:
+    """Whether a result value holds a NaN or infinite number anywhere."""
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, dict):
+        return any(_non_finite(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_non_finite(v) for v in value)
+    return False
+
+
+
+def _preview(value, items: int = 5):
+    """A result value cut short for the report (lists to `items` entries, dicts to twice that)."""
+    if isinstance(value, dict):
+        keys = list(value)
+        out = {k: _preview(value[k], items) for k in keys[:items * 2]}
+        if len(keys) > items * 2:
+            out['...'] = f"{len(keys) - items * 2} more"
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_preview(v, items) for v in value[:items]] + ([f"... {len(value) - items} more"] if len(value) > items else [])
+    return value
+
+
+
+def _smoke_evaluations(stack: PolicyStack, report: Report, run: RunData) -> None:
+    """
+    Run every evaluation on a synthetic run (`_sample_run`), on the same run as other policies would record it
+    (`_baseline_run`) and without bookings, and report exceptions, results that are not JSON-serializable dicts, and values the results dashboard cannot show; previews go
+    to ``report.info['smoke']['evaluations']``.
+
+    Args:
+        stack (PolicyStack): The policies, metrics and evaluations.
+        report (Report): Report the findings are added to.
+        run (RunData): The synthetic run.
+    """
+    files = _source_files(stack)
+    smoke = report.info.setdefault('smoke', {})
+    decided = Counter(f"{b['negotiation_metrics']['decided_by'] or 'nobody'}: {b['negotiation_metrics']['negotiation_outcome']}"
+                      for b in run.bookings)
+    out = {'run': {'bookings': len(run.bookings), 'patients': len(run.patients), 'outcomes': dict(decided),
+                   'note': "A synthetic run: one booking per review sample, booked as the policies decide (a negotiation "
+                           "alternates accepted and kept), all successful."},
+           'results': {}}
+    smoke['evaluations'] = out
+    if not run.bookings:
+        report.warning('smoke_skipped', "No sample booking could be made (the hooks failed on every sample), so the "
+                                        "evaluations were not run; fix the hook errors first.")
+        return
+    empty = replace(run, records=[])
+    baseline = _baseline_run(run, stack)
+    for evaluation in stack.evaluations:
+        try:
+            result = evaluation.evaluate(run)
+        except Exception as e:
+            report.error('evaluation_raised', f"`{evaluation.id}`.evaluate raised {type(e).__name__}: {e}", _user_frame(e, files))
+            continue
+        if not isinstance(result, dict):
+            report.error('bad_output', f"`{evaluation.id}`.evaluate must return a dict, got {type(result).__name__}.")
+            continue
+        try:
+            json.dumps(result, allow_nan=True)
+        except (TypeError, ValueError) as e:
+            report.error('bad_output', f"`{evaluation.id}` returned a result that is not JSON-serializable: {e}. Return "
+                                       f"numbers, strings, lists and dicts only (e.g. lists instead of sets or tuples "
+                                       f"of tuples, str for dates).")
+            continue
+        out['results'][evaluation.id] = _preview(result)
+        shown = {k: v for k, v in result.items() if not str(k).startswith('_')}
+        kinds = {k: evaluation_value_kind(v) for k, v in shown.items()}
+        other = sorted(k for k, kind in kinds.items() if kind == 'other')
+        if not shown:
+            report.warning('evaluation_format', f"`{evaluation.id}` returned no result keys (keys starting with '_' are "
+                                                f"not shown).")
+        if other:
+            report.warning('evaluation_format',
+                           f"`{evaluation.id}`: {other} are neither a number, {{label: number}}, a list of numbers nor a "
+                           f"list of flat records, so the results dashboard shows them as raw JSON. Split nested values "
+                           f"into one key per measure (e.g. `wait_by_band` and `visits_by_band` instead of "
+                           f"{{band: {{measure: value}}}}), or return a list of records for a table.")
+        units = result.get(POLICY_EVALUATION_UNITS_KEY)
+        if units is not None and not (isinstance(units, dict) and all(isinstance(v, str) for v in units.values())):
+            report.warning('evaluation_format', f"`{evaluation.id}`: `{POLICY_EVALUATION_UNITS_KEY}` must map result keys "
+                                                f"to unit strings, got {units!r}.")
+        if _non_finite(shown):
+            report.warning('evaluation_format', f"`{evaluation.id}` returned NaN or infinite numbers, which the results "
+                                                f"dashboard shows as missing; return None for values that cannot be "
+                                                f"computed.")
+        try:
+            evaluation.evaluate(baseline)
+        except Exception as e:
+            report.warning('evaluation_baseline_run',
+                           f"`{evaluation.id}`.evaluate raised {type(e).__name__}: {e} on the same run without this "
+                           f"config's policies and metrics. Runs are compared with runs of other policies (e.g. a "
+                           f"baseline) on the same evaluation: read user metrics and record fields with `.get()` and "
+                           f"return None (or skip the bookings) where they are missing.", _user_frame(e, files))
+        try:
+            evaluation.evaluate(empty)
+        except Exception as e:
+            report.warning('evaluation_empty_run',
+                           f"`{evaluation.id}`.evaluate raised {type(e).__name__}: {e} on a run without bookings. A real "
+                           f"run (or a group no booking falls in) can be empty: guard divisions, min / max and indexing, "
+                           f"and return None for what cannot be computed.", _user_frame(e, files))
+
+
+
+def _first_hospital(agent_data_path: str) -> dict:
+    """The agent data of the first hospital (empty without any)."""
+    files = [agent_data_path] if agent_data_path.endswith('.json') else sorted(get_files(agent_data_path, ext='json'))
+    return json_load(files[0]) if files else {}
+
+
+
+def _operating_window(agent_data_path: str) -> dict:
+    """
+    The operating window of the agent data's first hospital, as run metadata records it.
+
+    Args:
+        agent_data_path (str): An agent data JSON file, or a directory of them.
+
+    Returns:
+        dict: ``{'start_hour', 'end_hour', 'time_unit'}``.
+    """
+    window = (_first_hospital(agent_data_path).get('metadata') or {}).get('time') or {}
+    return {'start_hour': window.get('start_hour', 9.0), 'end_hour': window.get('end_hour', 18.0),
+            'time_unit': window.get('interval_hour', 0.05)}
+
+
+
 def _smoke_with_data(stack: PolicyStack, report: Report, agent_data_path: str, sample_dir: Optional[str] = None) -> None:
     """
     Check the required patient fields against the agent data, build (or reuse) the smoke-test samples from it, and run
@@ -516,6 +781,11 @@ def _smoke_with_data(stack: PolicyStack, report: Report, agent_data_path: str, s
     report.info['samples'] = {'review': len(review_ctxs), 'restrict': len(restrict_ctxs),
                               'digest': agent_data_digest(agent_data_path)[:12]}
     _smoke(stack, report, review_ctxs, restrict_ctxs, records)
+    if stack.evaluations:
+        window = _operating_window(agent_data_path)
+        capacity = capacity_table(_first_hospital(agent_data_path), window['start_hour'], window['end_hour'])
+        run = _sample_run(stack, review_ctxs, restrict_ctxs, records, window, capacity)
+        _smoke_evaluations(stack, report, run)
 
 
 
@@ -555,6 +825,13 @@ def validate_policy(path: str,
     if class_name is None:
         candidates = _class_names(tree, 'Policy')
         metrics = _class_names(tree, 'Metric')
+        evaluations = _class_names(tree, 'Evaluation')
+        if not candidates and evaluations:
+            report.error('evaluation_needs_config', f"{os.path.basename(path)} defines the evaluation(s) {evaluations} "
+                                                    f"and no policy. An evaluation runs only from a policy config that "
+                                                    f"lists it under `evaluations:`; save or validate it with that config "
+                                                    f"(with the policy it evaluates, or in a config of its own).")
+            return report
         if not candidates and metrics:
             report.error('metric_needs_config', f"{os.path.basename(path)} defines the metric(s) {metrics} and no policy. "
                                                 f"A metric runs only from a policy config that lists it under `metrics:`; "
@@ -613,7 +890,8 @@ def validate_config(paths: Union[str, os.PathLike, list],
         sample_dir (Optional[str], optional): Directory caching the samples (see `sample_contexts`). Defaults to None.
 
     Returns:
-        Report: The findings; ``info`` holds the loaded policies, metrics and evaluations and the smoke-test outcomes.
+        Report: The findings; ``info`` holds the loaded policies, metrics and evaluations and the smoke-test outcomes
+                (with the evaluations' results on a synthetic run).
     """
     paths = [paths] if isinstance(paths, (str, os.PathLike)) else list(paths or [])
     report = Report(info={'configs': [os.path.abspath(os.fspath(p)) for p in paths]})

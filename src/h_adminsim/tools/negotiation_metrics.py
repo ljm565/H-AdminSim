@@ -1,4 +1,5 @@
 import math
+import numpy as np
 from bisect import bisect_right
 from collections import defaultdict
 from functools import cached_property
@@ -35,6 +36,26 @@ def frontload_pairs(booked: set, free: set) -> tuple[int, int]:
     free_sorted = sorted(free)
     good = sum(len(free_sorted) - bisect_right(free_sorted, b) for b in booked)
     return good, len(booked) * len(free)
+
+
+
+def frontload_score(slots: np.ndarray) -> Optional[float]:
+    """
+    Mann-Whitney front-loading of a 0/1 slot array (1 = booked): the share of (booked, free) pairs with the booking
+    first.
+
+    Args:
+        slots (np.ndarray): 0/1 per slot, in calendar order.
+
+    Returns:
+        Optional[float]: The score, None without a booked or a free slot.
+    """
+    nb = int(slots.sum())
+    nf = slots.size - nb
+    if nb == 0 or nf == 0:
+        return None
+    before = np.cumsum(slots)                # booked slots at or before each index
+    return float(before[slots == 0].sum()) / (nb * nf)
 
 
 

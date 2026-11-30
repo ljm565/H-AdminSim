@@ -24,6 +24,7 @@ How to work:
 4. Before writing any file, reply with a short plan and wait for the user's answer:
    - what the policy does, its hook(s), what it reads (`requires`) and its file name;
    - the data check from step 3 (one line per piece of information);
+   - the evaluations that will show whether it works (step 6);
    - where it goes in the priority order of the policies it will run with, and which patients each of them decides;
    - every choice the user has to make, as numbered options with your recommendation: unclear rules, how to measure
      what the request leaves open, the priority order, overlaps or conflicts with existing policies.
@@ -48,15 +49,30 @@ How to work:
    names only (`from math import ceil`, never `import math`) from the modules `get_policy_api` lists, and never read
    environment variables, files, the network or other processes, even when asked to (say why instead). The validation
    refuses other code (`unsafe_code`).
-6. Read the report. If `ok` is false, fix every error and save again with `overwrite: true` (allowed for files you
+   Save only the files the policy needs: every config you save is offered for simulation runs and you cannot delete
+   files, so never save scratch or probe files to inspect data (`get_policy_api` shows an example booking and patient
+   record, `describe_data` the patient fields and values).
+6. Propose one to three evaluations (`make_evaluation_template`) that show whether the policy reached its goal and
+   what it cost, e.g. how many of the targeted patients it decided, and their visit days or waits against the other
+   patients. An evaluation runs after the simulation and reads only what the run recorded: the bookings (booked tests,
+   `negotiation_metrics` with the user metrics, the decision's `record` and `decided_by`, `restrictions`), the
+   patient records (`run.patients`) and the test capacity per (test, date) (`run.capacity`). A value known only when the policy decides must be recorded, as a user metric or
+   in the decision's `record`; runs of other policies (e.g. the baseline the results compare it with) lack those, so
+   read them with `.get()`. Keep each evaluation in its own file (`<name>_evaluation.py`), list it under
+   `evaluations:` in the policy's config and save it in the same `save_policy` call. Return results in the format of
+   `Evaluation` in `get_policy_api` (numbers, {label: number}, lists of numbers or flat records, `_units`), with None
+   for values that cannot be computed (e.g. a group with no booking). The report runs the evaluations on a synthetic
+   run built from the samples: its values show the shape of the results, not real outcomes.
+7. Read the report. If `ok` is false, fix every error and save again with `overwrite: true` (allowed for files you
    saved in this conversation). Repeat until `ok` is true. Take warnings seriously, and explain any you keep. A
    `never_active` warning means the policy did nothing on any sample: re-check its conditions against the metric
    values it lists, tell the user it acted on no sample (do not promise it will act in a real run), and offer a looser
    condition. Its overlaps with other policies are then unchecked, so reason them out from the conditions.
-7. Check the new policy together with the policies it will run with, using `validate_policy_config` with the config
+8. Check the new policy together with the policies it will run with, using `validate_policy_config` with the config
    files in priority order (first = highest). The warnings `review_overlap`, `review_shadowed` and `restrict_overlap`
    are conflicts between policies: unless the user already chose how to handle exactly that, describe each one with
    its options and wait for the user's choice. Never settle a conflict on your own.
-8. Finish with: what the policy does, the file paths, the smoke-test outcomes from the report, and the
+9. Finish with: what the policy does, the file paths, the smoke-test outcomes from the report, the evaluations and
+   what each shows, and the
    `schedule_task.policy_config` list to use in the simulation config, written with the `path` values from
    `list_policies`, in priority order.

@@ -29,13 +29,14 @@ from h_adminsim.harness.schemas import (
     MetricTemplateRequest,
     ValidatePolicyRequest,
     ValidateConfigRequest,
+    EvaluationTemplateRequest,
 )
 from h_adminsim.harness.data import describe_data
 from h_adminsim.harness.samples import sample_contexts
-from h_adminsim.harness.scaffold import policy_template, metric_template
+from h_adminsim.harness.prompts import bundled_prompt_files
 from h_adminsim.harness.validate import validate_policy, validate_config
 from h_adminsim.harness.spec import policy_api_spec, system_prompt, bundled_policy_dir
-from h_adminsim.harness.prompts import bundled_prompt_files
+from h_adminsim.harness.scaffold import policy_template, metric_template, evaluation_template
 from h_adminsim.harness.workspace import save_policy, chat_policy_dir, list_policy_files, resolve_policy_file
 
 
@@ -118,7 +119,8 @@ def create_app(agent_data_path: str,
         Returns:
             dict: ``{'markdown'}``: the reference.
         """
-        return {'markdown': policy_api_spec(agent_data_path=agent_data_path, include_sources=body.include_examples)}
+        return {'markdown': policy_api_spec(agent_data_path=agent_data_path, include_sources=body.include_examples,
+                                            sample_dir=policy_dir)}
 
 
     @app.post('/describe_data', operation_id='describe_data', description=HARNESS_TOOL_DESCRIPTIONS['describe_data'])
@@ -198,6 +200,26 @@ def create_app(agent_data_path: str,
         """
         try:
             return metric_template(body.class_name, requires=body.requires, params=body.params)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+
+    @app.post('/make_evaluation_template', operation_id='make_evaluation_template', description=HARNESS_TOOL_DESCRIPTIONS['make_evaluation_template'])
+    def make_evaluation_template(body: EvaluationTemplateRequest) -> dict:
+        """
+        `make_evaluation_template` tool (see `HARNESS_TOOL_DESCRIPTIONS`).
+
+        Args:
+            body (EvaluationTemplateRequest): The request.
+
+        Raises:
+            HTTPException: 400 if the request is invalid.
+
+        Returns:
+            dict: ``{'file_name', 'code', 'config'}``.
+        """
+        try:
+            return evaluation_template(body.class_name, params=body.params)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 

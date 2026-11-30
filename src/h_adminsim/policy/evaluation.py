@@ -4,6 +4,8 @@ import json
 from typing import ClassVar, Iterable, Optional, Union
 from dataclasses import dataclass, field, fields, is_dataclass
 
+import yaml
+
 from h_adminsim.registry.errors import PolicyError
 from h_adminsim.utils import log, colorstr
 from h_adminsim.utils.common_utils import decode_non_finite
@@ -40,27 +42,53 @@ class RunData:
         metadata: The run's ``_metadata`` (operating window, ``policies``, ``metrics``, ``evaluations``).
         records: Every follow-up result record in order, ``{'gt', 'pred', 'status', 'status_code'}``: the bookings and
             the cancellation / rescheduling events, successful or not.
+        patients: ``{patient name: patient record}`` of the follow-up patients, the records policies see as
+            `ctx.patient` (e.g. ``birthDate``, ``distance``, ``urgency``); a booking's record is
+            ``run.patients.get(booking['patient'])``. Empty when the run's agent data is not found.
+        capacity: Test capacity of the run's hospital, ``{test_code: {date: {'work_h', 'fixed_h'}}}``: the working
+            hours of the devices open that day and the hours already booked before the run (fixed schedule). The
+            follow-up bookings' hours are in ``bookings`` (``test[].schedule``), so a (test, date)'s booked share is
+            ``(fixed_h + its booked follow-up hours) / work_h``. Empty when the run's agent data is not found.
     """
     path: str
     result_file: str
     metadata: dict
     records: list = field(default_factory=list)
+    patients: dict = field(default_factory=dict)
+    capacity: dict = field(default_factory=dict)
 
     @property
     def bookings(self) -> list:
         """
-        The successful follow-up bookings (the ``pred`` of every passed record that holds a patient booking).
+        Each follow-up patient's booking, one per patient in booking order: the latest successful one, so a booking
+        the simulation moved earlier on its own (automatic rescheduling) is the moved one, with the
+        ``negotiation_metrics`` of the patient's original booking (the decision made when booking). A patient who
+        cancelled keeps the booking with ``status`` ``'cancelled'``.
 
-        Each booking carries ``patient``, ``urgency``, ``preference``, ``test`` (booked slots with ``result_ready_at``),
-        ``negotiation_metrics`` (built-in and user metrics, the decision, ``decided_by``; infinite values such as a free
-        win's ``gpc`` are floats), ``restrictions``
+        Each booking carries ``patient``, ``urgency``, ``preference``, ``test`` (booked slots with ``date``,
+        ``schedule`` ``[start_hour, end_hour]`` and ``result_ready_at``), ``negotiation_metrics``, ``restrictions``
         (``{policy id: [[test_code, date], ...]}`` blocked for this booking's tests) and ``capacity_protection``.
+        ``negotiation_metrics`` holds the built-in and user metrics (infinite values such as a free win's ``gpc`` are
+        floats), the deciding policy's ``record`` fields, ``decided_by`` (its id; None when no policy decided),
+        ``negotiation_action`` (``'keep'``, ``'auto'``, ``'negotiate'``; None when there was nothing to review) and
+        ``negotiation_outcome`` (``'accepted'`` / ``'forced'``: negotiated onto the hospital schedule, ``'kept'``: the
+        patient declined, ``'auto'``: booked the hospital schedule without negotiating, ``'none'``: no negotiation).
 
         Returns:
             list: The booking dicts.
         """
-        return [r['pred'] for r in self.records
-                if r['status'] is True and isinstance(r['pred'], dict) and 'patient' in r['pred']]
+        latest, decided = {}, {}
+        for r in self.records:
+            booking = r['pred']
+            if r['status'] is not True or not isinstance(booking, dict) or 'patient' not in booking:
+                continue
+            name = booking['patient']
+            if 'negotiation_metrics' in booking:
+                decided.setdefault(name, booking['negotiation_metrics'])
+            elif name in decided:    # a booking moved by the simulation carries no decision of its own
+                booking = {**booking, 'negotiation_metrics': decided[name]}
+            latest[name] = booking
+        return list(latest.values())
 
 
     @property
@@ -76,12 +104,15 @@ class RunData:
 
 
     @classmethod
-    def load(cls, path: str) -> "RunData":
+    def load(cls, path: str, agent_data: Optional[str] = None) -> "RunData":
         """
         Read a run's results directory.
 
         Args:
             path (str): The run's results directory.
+            agent_data (Optional[str], optional): Agent data file or directory the run simulated, for `patients`.
+                                                  Defaults to None (the ``agent_test_data`` of the run's ``args.yaml``
+                                                  when that path exists).
 
         Raises:
             FileNotFoundError: If no ``*_result.json`` is found under `path`.
@@ -90,7 +121,7 @@ class RunData:
         Returns:
             RunData: The run.
         """
-        from h_adminsim.utils.policy_utils import run_policies
+        from h_adminsim.utils.policy_utils import run_policies, followup_patient_records
 
         files = sorted(get_files(path, '_result.json'))
         if not files:
@@ -108,7 +139,98 @@ class RunData:
             pred = r['pred']
             if isinstance(pred, dict) and isinstance(pred.get('negotiation_metrics'), dict):
                 r['pred'] = {**pred, 'negotiation_metrics': decode_non_finite(pred['negotiation_metrics'])}
-        return cls(path=path, result_file=files[0], metadata=metadata, records=records)
+
+        agent_data = agent_data or _args_agent_data(path)
+        patients, capacity = {}, {}
+        if agent_data and os.path.exists(agent_data):
+            sources = [agent_data] if agent_data.endswith('.json') else sorted(get_files(agent_data, ext='json'))
+            hospital = os.path.basename(files[0]).split('_agent_result')[0]
+            for source in sources:
+                data = json_load(source)
+                patients.update(followup_patient_records(data))
+                if len(sources) == 1 or os.path.basename(source).split('_agent')[0] == hospital:
+                    capacity = capacity_table(data, metadata.get('start_hour'), metadata.get('end_hour'))
+        return cls(path=path, result_file=files[0], metadata=metadata, records=records, patients=patients,
+                   capacity=capacity)
+
+
+
+def capacity_table(agent_data: dict, start_hour: Optional[float] = None, end_hour: Optional[float] = None) -> dict:
+    """
+    A hospital's test capacity as `RunData.capacity` holds it.
+
+    Args:
+        agent_data (dict): The hospital's agent data.
+        start_hour (Optional[float], optional): Opening hour. Defaults to None (the agent data's).
+        end_hour (Optional[float], optional): Closing hour. Defaults to None (the agent data's).
+
+    Returns:
+        dict: ``{test_code: {date: {'work_h', 'fixed_h'}}}``.
+    """
+    from h_adminsim.tools.run_analysis import test_capacity_hours
+
+    window = (agent_data.get('metadata') or {}).get('time') or {}
+    work, fixed = test_capacity_hours(agent_data, start_hour if start_hour is not None else window.get('start_hour', 9.0),
+                                      end_hour if end_hour is not None else window.get('end_hour', 18.0))
+    table = {}
+    for (code, date), hours in sorted(work.items()):
+        table.setdefault(code, {})[date] = {'work_h': round(float(hours), 4), 'fixed_h': round(float(fixed[(code, date)]), 4)}
+    return table
+
+
+
+def _args_agent_data(path: str) -> Optional[str]:
+    """
+    The agent data a run's ``args.yaml`` names (``agent_test_data``), if that path exists.
+
+    Args:
+        path (str): The run's results directory.
+
+    Returns:
+        Optional[str]: The path, or None.
+    """
+    args_path = os.path.join(path, 'args.yaml')
+    if not os.path.isfile(args_path):
+        return None
+    try:
+        with open(args_path) as f:
+            value = (yaml.safe_load(f) or {}).get('agent_test_data')
+    except (OSError, yaml.YAMLError):
+        return None
+    return value if isinstance(value, str) and os.path.exists(value) else None
+
+
+
+def _is_number(value) -> bool:
+    return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool))
+
+
+
+def evaluation_value_kind(value) -> str:
+    """
+    How one value of an evaluation result is shown when runs are compared (see `Evaluation`).
+
+    Args:
+        value: The value.
+
+    Returns:
+        str: ``'number'`` (int / float / None), ``'text'`` (str / bool), ``'categories'`` ({label: number}),
+             ``'distribution'`` (a list of numbers), ``'records'`` (a non-empty list of {field: number / str / bool}),
+             or ``'other'`` (anything else, shown as raw JSON).
+    """
+    if _is_number(value):
+        return 'number'
+    if isinstance(value, (str, bool)):
+        return 'text'
+    if isinstance(value, dict):
+        return 'categories' if all(isinstance(k, str) and _is_number(v) for k, v in value.items()) else 'other'
+    if isinstance(value, (list, tuple)):
+        if all(_is_number(v) for v in value):
+            return 'distribution'
+        if all(isinstance(r, dict) and all(isinstance(k, str) and (_is_number(v) or isinstance(v, (str, bool)))
+                                           for k, v in r.items()) for r in value):
+            return 'records'
+    return 'other'
 
 
 
@@ -119,6 +241,17 @@ class Evaluation:
     Evaluations read what the simulation recorded: each booking's ``negotiation_metrics`` (including user metrics and
     whatever a `review` policy put in its decision's ``record``), its ``restrictions`` per `restrict` policy, its booked
     tests, and the run metadata. Like a policy, an evaluation is a dataclass whose fields are its configuration.
+
+    Result format: a flat dict whose values are shown side by side for the compared runs, by their kind
+    (`evaluation_value_kind`):
+        - a number (int / float, None when it cannot be computed): one bar per run;
+        - {label: number}: bars per label, e.g. a rate per distance band;
+        - a list of numbers: a distribution per run, e.g. every booking's wait in days;
+        - a list of {field: number / str / bool}: a table, e.g. one row per group;
+        - a str or bool: shown as text.
+    Other values (e.g. dicts nested in dicts) are shown as raw JSON, so prefer one key per measure. Keys starting with
+    '_' are not results; ``'_units'`` maps result keys to their units (e.g. ``{'_units': {'wait': 'days'}}``; the unit
+    ``'share'`` marks values in [0, 1], shown as percentages).
     """
     api_version: ClassVar[int] = 1
     name: ClassVar[str] = ''
@@ -174,7 +307,8 @@ def _run_snapshot_paths(run_dir: str) -> list:
 
 def run_evaluations(run_dirs: list,
                     configs: Optional[Union[str, list]] = None,
-                    save: bool = False) -> dict:
+                    save: bool = False,
+                    agent_data: Optional[str] = None) -> dict:
     """
     Run user-defined evaluations on finished runs.
 
@@ -188,6 +322,8 @@ def run_evaluations(run_dirs: list,
                                                         Defaults to None (each run's own snapshot).
         save (bool, optional): Whether to save the report to ``custom_report.json`` in the parent folder of the first
                                run. Defaults to False.
+        agent_data (Optional[str], optional): Agent data the runs simulated, for `RunData.patients`. Defaults to None
+                                              (each run's ``args.yaml``).
 
     Raises:
         PolicyError: If a run has no evaluation to run, or an evaluation returns a non-JSON-serializable result.
@@ -200,7 +336,7 @@ def run_evaluations(run_dirs: list,
     shared = load_policy_config(configs).evaluations if configs is not None else None
     report = {}
     for run_dir in run_dirs:
-        run = RunData.load(run_dir)
+        run = RunData.load(run_dir, agent_data=agent_data)
         if shared is not None:
             evaluations = shared
         else:

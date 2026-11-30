@@ -27,11 +27,12 @@ from h_adminsim.policy.context import RestrictContext, ReviewContext, PatientVie
 from h_adminsim.policy.stack import PolicyStack
 from h_adminsim.policy.metric import Metric
 from h_adminsim.policy.evaluation import Evaluation, RunData
-from h_adminsim.policy.builder import builtin_policy_config_dir, load_policy_config
 from h_adminsim.policy.registry import registered_policies
+from h_adminsim.policy.builder import builtin_policy_config_dir, load_policy_config
 from h_adminsim.tools.negotiation_metrics import NegotiationMetrics
-from h_adminsim.harness.validate import load_patient_records
+from h_adminsim.harness.samples import sample_contexts
 from h_adminsim.harness.prompts import prompt_contract
+from h_adminsim.harness.validate import load_patient_records, _operating_window, _sample_booking
 from h_adminsim.utils.policy_utils import available_patient_fields
 
 _IMPORT_LINE = "from h_adminsim.policy import Policy, Decision, PolicyError, RestrictContext, ReviewContext"
@@ -162,7 +163,35 @@ def _rules() -> list[str]:
 
 
 
-def policy_api_spec(agent_data_path: Optional[str] = None, fmt: str = 'markdown', include_sources: bool = True) -> Union[str, dict]:
+def _booking_example(agent_data_path: str, sample_dir: str) -> Optional[dict]:
+    """
+    One booking as `RunData.bookings` holds it, made from the first smoke-test sample (built or cached in
+    `sample_dir`), cut short: two tests, the two compared schedules (``_P`` / ``_T``) left out of the metrics.
+
+    Args:
+        agent_data_path (str): Agent data the samples are built from.
+        sample_dir (str): Directory caching the samples (see `sample_contexts`).
+
+    Returns:
+        Optional[dict]: The booking, or None without samples.
+    """
+    try:
+        review, _ = sample_contexts(agent_data_path, sample_dir)
+    except Exception:
+        return None
+    if not review:
+        return None
+    booking = _sample_booking(review[0], {}, Decision.keep(), 'none', {}, False, _operating_window(agent_data_path))
+    metrics = {k: v for k, v in booking['negotiation_metrics'].items() if not k.startswith('_')}
+    return {**booking, 'test': booking['test'][:2], 'negotiation_metrics': metrics,
+            'restrictions': {'<restrict policy id>': [['<test_code>', 'YYYY-MM-DD']]}}
+
+
+
+def policy_api_spec(agent_data_path: Optional[str] = None,
+                    fmt: str = 'markdown',
+                    include_sources: bool = True,
+                    sample_dir: Optional[str] = None) -> Union[str, dict]:
     """
     Description of the policy API for an LLM writing policies, built from the installed package (docstrings,
     signatures, constants and the built-in policies' source), so it always matches the installed version.
@@ -173,6 +202,9 @@ def policy_api_spec(agent_data_path: Optional[str] = None, fmt: str = 'markdown'
         fmt (str, optional): ``'markdown'`` or ``'dict'``. Defaults to 'markdown'.
         include_sources (bool, optional): Whether to include the built-in policies' source code as examples (about
                                           half the text). Defaults to True.
+        sample_dir (Optional[str], optional): Directory caching the smoke-test samples of `agent_data_path`; given, an
+                                              example booking (as evaluations see it) is made from them. Defaults to
+                                              None.
 
     Raises:
         ValueError: If `fmt` is unknown.
@@ -224,7 +256,8 @@ def policy_api_spec(agent_data_path: Optional[str] = None, fmt: str = 'markdown'
         },
         'metric': {'doc': inspect.getdoc(Metric), 'compute': _method(Metric, 'compute')},
         'evaluation': {'doc': inspect.getdoc(Evaluation), 'evaluate': _method(Evaluation, 'evaluate'),
-                       'run_data': inspect.getdoc(RunData), 'bookings': inspect.getdoc(RunData.bookings)},
+                       'run_data': inspect.getdoc(RunData), 'bookings': inspect.getdoc(RunData.bookings),
+                       'booking_example': _booking_example(agent_data_path, sample_dir) if agent_data_path and sample_dir else None},
         'config_format': _config_format(),
         'negotiation_prompts': prompt_contract(),
         'builtin_policies': [
@@ -311,6 +344,10 @@ def _to_markdown(spec: dict) -> str:
     e = spec['evaluation']
     out += ["## User-defined evaluations (`Evaluation`)", e['doc'], ""] + _code(f"def {e['evaluate']['signature']}: ...")
     out += [e['evaluate']['doc'], "", "### `RunData`", e['run_data'], "", "`RunData.bookings`: " + e['bookings'], ""]
+    if e['booking_example'] is not None:
+        out += ["Example booking (cut short; `negotiation_metrics` also holds `_P` / `_T`, the two schedules compared, "
+                "and the user metrics and decision record of the run's policies):"]
+        out += _code(_json(e['booking_example']), 'json') + [""]
     out += ["## Policy config file"] + _code(spec['config_format'], 'yaml') + [""]
     out += ["## Negotiation prompts"] + [f"- {r}" for r in spec['negotiation_prompts']] + [""]
 

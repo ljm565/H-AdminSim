@@ -21,13 +21,20 @@ class MetricTemplateRequest(BaseModel):
     params: dict[str, Any] = Field({}, description='Parameters with default values (bool, int, float or str).')
 
 
+class EvaluationTemplateRequest(BaseModel):
+    class_name: str = Field(..., description="Evaluation class name, e.g. 'UrgentWaitCheck'.")
+    params: dict[str, Any] = Field({}, description='Parameters with default values (bool, int, float or str).')
+
+
 class SaveRequest(BaseModel):
     files: dict[str, Any] = Field(..., description="{file name: full content}: the policy file, metric files "
-                                                   "('<name>_metric.py') and text assets ('<name>.txt'). The config YAML "
-                                                   "goes in `config`, not here.")
+                                                   "('<name>_metric.py'), evaluation files ('<name>_evaluation.py') and "
+                                                   "text assets ('<name>.txt'). The config YAML goes in `config`, not "
+                                                   "here.")
     config: Optional[str] = Field(None, description="Policy config YAML loading the files: `file:<file>:<Class>` "
-                                                    "sources, `metrics:` before the policies reading them, `assets:` "
-                                                    "for text files. Required when saving more than one file.")
+                                                    "sources, `metrics:` before the policies reading them, "
+                                                    "`evaluations:`, `assets:` for text files. Required when saving "
+                                                    "more than one file.")
     config_name: Optional[str] = Field(None, description="Config file name, e.g. 'urgent_keep.yaml' (default: the "
                                                          "first Python file's name with .yaml).")
     overwrite: bool = Field(False, description='Replace existing files: files you saved in this conversation, or others once the user agreed.')

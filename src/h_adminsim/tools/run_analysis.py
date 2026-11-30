@@ -3,14 +3,20 @@ import math
 import numpy as np
 from decimal import Decimal, getcontext
 from collections import Counter, defaultdict
-from typing import Iterable, Iterator, Optional
+from typing import Iterable, Iterator
 
 from h_adminsim.tools.evaluator import FollowUpVisitEvaluator
-from h_adminsim.tools.negotiation_metrics import frontload_pairs
+from h_adminsim.tools.negotiation_metrics import frontload_pairs, frontload_score
 from h_adminsim.policy.builtin.capacity_protection import CapacityProtectionPolicy
 from h_adminsim.utils.policy_utils import run_policy_summary
 from h_adminsim.utils.filesys_utils import get_files, json_load
-from h_adminsim.utils.common_utils import compare_iso_time, encode_non_finite, get_iso_time, str_to_datetime
+from h_adminsim.utils.common_utils import (
+    compare_iso_time,
+    convert_time_to_segment,
+    encode_non_finite,
+    get_iso_time,
+    str_to_datetime,
+)
 from h_adminsim.registry.analysis import ANALYSIS_VERSION, ANALYSIS_RESERVED_RATIOS
 
 # Protection window a run without capacity protection is measured over (the built-in policy's defaults)
@@ -19,24 +25,9 @@ DEFAULT_WINDOW = {'horizon_days': CapacityProtectionPolicy.horizon_days,
 
 
 
-def segment_range(interval: list, start_hour: float, time_unit: float, nseg: int) -> range:
-    """
-    Slot indices `[a, b)` an `[start, end]` hour interval covers within the operating day.
-
-    The epsilon keeps float noise (e.g. 9.05 / 0.05 = 0.9999...) from shifting a boundary slot.
-
-    Args:
-        interval (list): `[start hour, end hour]`.
-        start_hour (float): Opening hour.
-        time_unit (float): Slot length in hours.
-        nseg (int): Slots per day.
-
-    Returns:
-        range: The slot indices.
-    """
-    a = max(0, math.floor((float(interval[0]) - start_hour) / time_unit + 1e-9))
-    b = min(nseg, math.ceil((float(interval[1]) - start_hour) / time_unit - 1e-9))
-    return range(a, b)
+def _is_patient_row(gt) -> bool:
+    """Whether a follow-up result row is a patient's booking (not a rescheduling or cancellation event)."""
+    return isinstance(gt, dict) and not ({'reschedule', 'cancel'} & set(gt))
 
 
 
@@ -54,7 +45,7 @@ def calendar_axis(sources: Iterable[dict], start_hour: float, end_hour: float, t
     Returns:
         dict: `{device: (offset {date: first slot}, universe set, initially booked set)}`.
     """
-    nseg = round((end_hour - start_hour) / time_unit)
+    nseg = len(convert_time_to_segment(start_hour, end_hour, time_unit))
     busy = {}
     for data in sources:
         for tests in (data.get('test') or {}).values():
@@ -65,7 +56,7 @@ def calendar_axis(sources: Iterable[dict], start_hour: float, end_hour: float, t
                         occupied = set()
                         for interval in (intervals or []):
                             if isinstance(interval, (list, tuple)) and len(interval) >= 2:
-                                occupied.update(segment_range(interval, start_hour, time_unit, nseg))
+                                occupied.update(convert_time_to_segment(start_hour, end_hour, time_unit, interval))
                         per_date[date] = occupied
 
     axis = {}
@@ -83,8 +74,8 @@ def calendar_axis(sources: Iterable[dict], start_hour: float, end_hour: float, t
 def replay_bookings(preds: Iterable[dict],
                     axis: dict,
                     start_hour: float,
-                    time_unit: float,
-                    nseg: int) -> Iterator[tuple[dict, dict, dict]]:
+                    end_hour: float,
+                    time_unit: float) -> Iterator[tuple[dict, dict, dict]]:
     """
     Replay a run's follow-up bookings on the calendar axis in processing order, releasing cancelled ones.
 
@@ -97,8 +88,8 @@ def replay_bookings(preds: Iterable[dict],
         preds (Iterable[dict]): Final predictions in stored (processing) order.
         axis (dict): `calendar_axis` of the run's hospitals.
         start_hour (float): Opening hour.
+        end_hour (float): Closing hour.
         time_unit (float): Slot length in hours.
-        nseg (int): Slots per day.
 
     Returns:
         Iterator[tuple[dict, dict, dict]]: `(pred, freed, added)` per booking with test slots; `freed` / `added` are
@@ -114,7 +105,7 @@ def replay_bookings(preds: Iterable[dict],
             if not (dev and date and sch) or dev not in axis or date not in axis[dev][0]:
                 continue
             off = axis[dev][0][date]
-            added.setdefault(dev, []).extend(off + i for i in segment_range(sch, start_hour, time_unit, nseg))
+            added.setdefault(dev, []).extend(off + i for i in convert_time_to_segment(start_hour, end_hour, time_unit, sch))
         if not added:
             continue
         cancelled = fp.get('status') == 'cancelled'
@@ -145,26 +136,6 @@ def replay_bookings(preds: Iterable[dict],
 
 
 
-def frontload_score(slots: np.ndarray) -> Optional[float]:
-    """
-    Mann-Whitney front-loading of a 0/1 slot array (1 = booked): the share of (booked, free) pairs with the booking
-    first.
-
-    Args:
-        slots (np.ndarray): 0/1 per slot, in calendar order.
-
-    Returns:
-        Optional[float]: The score, None without a booked or a free slot.
-    """
-    nb = int(slots.sum())
-    nf = slots.size - nb
-    if nb == 0 or nf == 0:
-        return None
-    before = np.cumsum(slots)                # booked slots at or before each index
-    return float(before[slots == 0].sum()) / (nb * nf)
-
-
-
 def frontload_curve(preds: Iterable[dict], sources: Iterable[dict], start_hour: float, end_hour: float,
                     time_unit: float) -> dict:
     """
@@ -181,7 +152,6 @@ def frontload_curve(preds: Iterable[dict], sources: Iterable[dict], start_hour: 
         dict: `y` (U per step) and `clock_cross` (index of the first booking made once the hospital clock reached the
               first test date; past it, free slots on past dates distort U), None if it never did.
     """
-    nseg = round((end_hour - start_hour) / time_unit)
     axis = calendar_axis(sources, start_hour, end_hour, time_unit)
     arrs = {}
     for d, (_, uni, b0) in axis.items():
@@ -196,7 +166,7 @@ def frontload_curve(preds: Iterable[dict], sources: Iterable[dict], start_hour: 
 
     first_date = min(date for offset, _, _ in axis.values() for date in offset)
     calendar_start, clock_cross, ys = None, None, [mean()]
-    for fp, freed, added in replay_bookings(preds, axis, start_hour, time_unit, nseg):
+    for fp, freed, added in replay_bookings(preds, axis, start_hour, end_hour, time_unit):
         for dev, slots in freed.items():
             arrs[dev][slots] = 0
         for dev, slots in added.items():
@@ -228,7 +198,7 @@ def device_frontload(preds: list[dict], source: dict, start_hour: float, end_hou
     Returns:
         dict: `{device: {'u': score or None, 'n': bookings}}` for every device with free slots.
     """
-    nseg = round((end_hour - start_hour) / time_unit)
+    nseg = len(convert_time_to_segment(start_hour, end_hour, time_unit))
     vacant = {}
     for tests in (source.get('test') or {}).values():
         for test in tests:
@@ -237,7 +207,7 @@ def device_frontload(preds: list[dict], source: dict, start_hour: float, end_hou
                 for date, intervals in (info.get('schedule') or {}).items():
                     occupied = set()
                     for interval in (intervals or []):
-                        occupied.update(segment_range(interval, start_hour, time_unit, nseg))
+                        occupied.update(convert_time_to_segment(start_hour, end_hour, time_unit, interval))
                     free = set(range(nseg)) - occupied
                     if free:                # a date the device is closed all day is left out
                         per_date[date] = free
@@ -256,7 +226,7 @@ def device_frontload(preds: list[dict], source: dict, start_hour: float, end_hou
         offset = {d: i * nseg for i, d in enumerate(sorted(per_date))}
         universe = {offset[d] + s for d, free in per_date.items() for s in free}
         booked = {offset[date] + s for date, sch in bookings.get(dev, []) if date in offset
-                  for s in segment_range(sch, start_hour, time_unit, nseg)} & universe
+                  for s in convert_time_to_segment(start_hour, end_hour, time_unit, sch)} & universe
         free = universe - booked
         if not booked:
             u = None
@@ -270,7 +240,7 @@ def device_frontload(preds: list[dict], source: dict, start_hour: float, end_hou
 
 
 
-def _date_capacity(source: dict, start_hour: float, end_hour: float) -> tuple[dict, dict]:
+def test_capacity_hours(source: dict, start_hour: float, end_hour: float) -> tuple[dict, dict]:
     """
     Working and fixed (pre-booked) hours per (test, date) of the open devices: a device closed all day adds none.
 
@@ -371,7 +341,7 @@ def _hospital_analysis(result_file: str, source: dict, evaluator: FollowUpVisitE
                 items[(t['code'], t['date'])].append((booked_at, fp.get('urgency'), hours))
 
     # Capacity per test date, and whether the date is over by the run's end (nothing on it can change any more)
-    work, fixed = _date_capacity(source, start_hour, end_hour)
+    work, fixed = test_capacity_hours(source, start_hour, end_hour)
     all_dates = sorted({d for _, d in work})
     opening = {d: str_to_datetime(get_iso_time(start_hour, d, offset)) for d in all_dates}
     closing = {d: str_to_datetime(get_iso_time(end_hour, d, offset)) for d in all_dates}
@@ -394,9 +364,9 @@ def _hospital_analysis(result_file: str, source: dict, evaluator: FollowUpVisitE
     curve = frontload_curve(preds, [source], start_hour, end_hour, time_unit)
     return {
         'hospital': os.path.basename(result_file).split('_agent_result')[0],
-        'bookings': {
-            'rows': sum(1 for gt, _, _ in rows if isinstance(gt, dict)),
-            'booked': sum(1 for gt, fp, st in rows if isinstance(gt, dict) and st is True and isinstance(fp, dict)),
+        'bookings': {   # follow-up patients, not their rescheduling / cancellation events
+            'rows': sum(1 for gt, _, _ in rows if _is_patient_row(gt)),
+            'booked': sum(1 for gt, fp, st in rows if _is_patient_row(gt) and st is True and isinstance(fp, dict) and 'patient' in fp),
         },
         'negotiation': {'stats': stats, 'cohort': encode_non_finite(cohort)},
         'access': evaluator._protection_summary(result_file, window),
