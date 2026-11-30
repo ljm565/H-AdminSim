@@ -16,6 +16,7 @@ from h_adminsim.environment.hospital import HospitalEnvironment
 from h_adminsim.utils.filesys_utils import json_load, json_save_fast, get_files
 from h_adminsim.utils.common_utils import (
     get_iso_time,
+    intake_status,
     str_to_datetime,
     init_result_dict,
     compare_iso_time,
@@ -556,10 +557,11 @@ class Simulator:
             resume (bool, optional): Whether to resume a previous simulation if result files exist. Defaults to False.
             verbose (bool, optional): Whether to print detailed logs during task execution. Defaults to False.
             on_patient (Optional[Callable[[dict], None]], optional): Called after each patient with the progress:
-                ``{'hospital', 'hospital_index', 'hospitals', 'done', 'total', 'visit_type', 'simulated'}`` (`done`
-                and `total` count this hospital's patients, follow-ups included; `total` is the plan, a follow-up
-                whose first visit never happens is not simulated; `simulated` is False when no task ran for the
-                patient, e.g. one a resumed run already did). Defaults to None.
+                ``{'hospital', 'hospital_index', 'hospitals', 'done', 'total', 'visits', 'visit_type', 'simulated'}``
+                (`done` and `total` count this hospital's visits, a patient's follow-up included; `visits` splits
+                them by visit type, ``{visit type: {'done', 'total'}}``; `total` is the plan, a follow-up whose first
+                visit never happens is not simulated; `simulated` is False when no task ran for the patient, e.g. one
+                a resumed run already did). Defaults to None.
         """
         # Initialize environment
         self._env_setup(self.random_seed, resume)
@@ -601,6 +603,8 @@ class Simulator:
                 ready = list(agent_simulation_data.get('_ready_followups', []))
                 processed_first_patients = set(done_patients.get('first_visit_scheduling', set()))
                 total = len(first_queue) + len(pending) + len(ready)
+                visits = {'first_visit': {'done': 0, 'total': len(first_queue)},
+                          'follow_up_visit': {'done': 0, 'total': len(pending) + len(ready)}}
 
                 while first_queue or ready or pending:
                     Simulator._promote_eligible_followups(pending, ready, environment, processed_first_patients)
@@ -651,9 +655,11 @@ class Simulator:
                     
                     # Index for debugging
                     index += 1
+                    visits[test_data['visit_type']]['done'] += 1
                     if on_patient is not None:
                         on_patient({'hospital': basename, 'hospital_index': hospital_index,
                                     'hospitals': len(agent_simulation_data_files), 'done': index, 'total': total,
+                                    'visits': {k: dict(v) for k, v in visits.items()},
                                     'visit_type': test_data['visit_type'], 'simulated': simulated})
 
                 # Logging the results
@@ -662,8 +668,8 @@ class Simulator:
                     if task_name.startswith('_'):    # Environment state, not a task's result
                         continue
                     if task_name == 'first_visit_intake':
-                        statuses = [all(s.values()) for s in result['status']]
-                        status_codes = ['/'.join(s.values()) for s in result['status_code']]
+                        statuses = [all(intake_status(s).values()) for s in result['status']]
+                        status_codes = ['/'.join(intake_status(s).values()) for s in result['status_code']]
                     else:
                         statuses = result['status']
                         status_codes = result['status_code']

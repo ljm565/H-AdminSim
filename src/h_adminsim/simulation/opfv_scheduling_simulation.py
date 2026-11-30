@@ -672,13 +672,21 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
         if not intake_executed:
             self._init_agents(verbose=verbose)
             self.admin_staff_mas.root.next_step = 'first_visit_scheduling' # Assuming that the intake task was done successfully
-        else:
-            assert self.admin_staff_mas.root.next_step == 'first_visit_scheduling', \
-                colorstr("red", f"Orchestrator `next_step` must be a `first_visit_scheduling`")
-        
+
         # Initialize necessary variables
         self._init_history()
         patient_token_stats, staff_token_stats = {}, {}
+
+        # An intake that did not hand over to scheduling (e.g. a misrouted turn) fails this patient's scheduling
+        if intake_executed and self.admin_staff_mas.root.next_step != 'first_visit_scheduling':
+            error = AgentSelectionError(colorstr(
+                "red", f"Orchestrator `next_step` must be `first_visit_scheduling`, got {self.admin_staff_mas.root.next_step}"
+            ))
+            result_dict = self._resolve_simulation_error(
+                error, 'scheduling', gt_data[0],
+                error_codes={AgentSelectionError: STATUS_CODES['agent']},      # Wrong agent activated
+            )
+            return doctor_information, result_dict, {'patient_token': patient_token_stats, 'admin_staff_token': staff_token_stats}
         staff_token_callback = TokenUsageCallback()
         filtered_doctor_information = self.environment.get_doctor_schedule(
             doctor_information=doctor_information,

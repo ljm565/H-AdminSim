@@ -23,6 +23,7 @@ from openai import (
 from typing import Optional, Union, Any, Callable, Iterable
 
 from h_adminsim.registry import variables
+from h_adminsim.registry.errors import STATUS_CODES
 from h_adminsim.registry.d_class import ConversationState
 from h_adminsim.registry.phrases import OPFU_UNAVAILABLE_PHRASE_PATIENT, OPFU_UNAVAILABLE_PHRASE_STAFF
 from h_adminsim.registry.variables import HALF_DAY_BOUNDARY_HOUR, HALF_DAY_ALIASES, HALF_DAY_WORD, HALF_DAY_RANGE
@@ -608,6 +609,23 @@ def personal_id_to_birth_date(personal_id: str,
         return f"{random.choice(['19', '20'])}{yy}-{mm}-{dd}"
 
     return candidates[0].strftime("%Y-%m-%d")
+
+
+
+def intake_status(value: Union[dict, bool, str]) -> dict:
+    """
+    An intake status or status code as `{'patient', 'staff'}`; older results stored an agent selection error as one
+    staff value.
+
+    Args:
+        value (Union[dict, bool, str]): The stored status (flags) or status code.
+
+    Returns:
+        dict: `{'patient', 'staff'}`, the patient side passing when only the staff side was stored.
+    """
+    if isinstance(value, dict):
+        return value
+    return {'patient': STATUS_CODES['correct'] if isinstance(value, str) else True, 'staff': value}
 
 
 

@@ -9,6 +9,7 @@ from typing import Any, Iterator, Optional, Union
 from h_adminsim.utils import log, colorstr
 from h_adminsim.utils.common_utils import (
     get_iso_time,
+    intake_status,
     hours_between,
     str_to_datetime,
     encode_non_finite,
@@ -76,7 +77,7 @@ class Evaluator:
         # Macro-wise evaluation
         log('--------------Macro-wise Evaluation--------------')
         for task, value in aggregated_results.items():
-            statuses = [[all(s.values()) for s in single_s] for single_s in value['status']] if task == 'first_visit_intake' else value['status']
+            statuses = [[all(intake_status(s).values()) for s in single_s] for single_s in value['status']] if task == 'first_visit_intake' else value['status']
             accuracies = [sum(x if isinstance(x, bool) else sum(x) for x in status) / sum(1 if isinstance(x, bool) else len(x) for x in status) * 100 for status in statuses]
             avg_accuracy = sum(accuracies) / len(accuracies)
             stdv = round((sum((x - avg_accuracy) ** 2 for x in accuracies) / len(accuracies)) ** 0.5, 2) if len(accuracies) > 1 else 0.0
@@ -91,16 +92,16 @@ class Evaluator:
         for task, value in aggregated_results.items():
             if task == 'first_visit_intake':
                 # Statuses
-                _status = [[all(s.values()) for s in single_s] for single_s in value['status']]
-                _patient_status = [[s['patient'] for s in single_s] for single_s in value['status']]
-                _staff_status = [[s['staff'] for s in single_s] for single_s in value['status']]
+                _status = [[all(intake_status(s).values()) for s in single_s] for single_s in value['status']]
+                _patient_status = [[intake_status(s)['patient'] for s in single_s] for single_s in value['status']]
+                _staff_status = [[intake_status(s)['staff'] for s in single_s] for single_s in value['status']]
                 status = [x for y in sum(_status, []) for x in (y if isinstance(y, list) or isinstance(y, tuple) else [y])]
                 patient_status = [x for y in sum(_patient_status, []) for x in (y if isinstance(y, list) or isinstance(y, tuple) else [y])]
                 staff_status = [x for y in sum(_staff_status, []) for x in (y if isinstance(y, list) or isinstance(y, tuple) else [y])]
 
                 # Status codes
-                _patient_status_code = [[sc['patient'] for sc in single_sc] for single_sc in value['status_code']]
-                _staff_status_code = [[sc['staff'] for sc in single_sc] for single_sc in value['status_code']]
+                _patient_status_code = [[intake_status(sc)['patient'] for sc in single_sc] for single_sc in value['status_code']]
+                _staff_status_code = [[intake_status(sc)['staff'] for sc in single_sc] for single_sc in value['status_code']]
                 patient_status_code = [x for y in sum(_patient_status_code, []) for x in (y if isinstance(y, list) or isinstance(y, tuple) else [y])]
                 staff_status_code = [x for y in sum(_staff_status_code, []) for x in (y if isinstance(y, list) or isinstance(y, tuple) else [y])]
 
@@ -295,12 +296,12 @@ class FirstVisitEvaluator(Evaluator):
             log("No 'first_visit_intake' results found; skipping department evaluation.", level='warning')
             return
 
-        status = [all(s.values()) for s in aggregated_results['first_visit_intake']['status']]
+        status = [all(intake_status(s).values()) for s in aggregated_results['first_visit_intake']['status']]
         total_n, dept_err_n = len(gt), 0
         for g, p, s in zip(gt, pred, status):
             if not s:
                 gt_depts = g['department']
-                pred_dept = p['department'][0]
+                pred_dept = p['department'][0] if isinstance(p, dict) else None     # no prediction: the intake failed
 
                 if pred_dept not in gt_depts:
                     dept_err_n += 1

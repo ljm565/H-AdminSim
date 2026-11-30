@@ -280,8 +280,8 @@ class OutpatientFirstIntake(OutpatientTask):
                 self.admin_staff_mas.aggregate_token_usages(),
             )
             results['pred'].append(None)
-            results['status'].append(False)
-            results['status_code'].append(STATUS_CODES['agent'])
+            results['status'].append({'patient': True, 'staff': False})    # the staff misrouted; the patient is not judged
+            results['status_code'].append({'patient': STATUS_CODES['correct'], 'staff': STATUS_CODES['agent']})
             results['trial'].append(['agent selection error'])
             results['dialog'].append(preprocess_dialog(e.dialog_history) if e.dialog_history else '')
             results['token'].append(self.token_stats)
