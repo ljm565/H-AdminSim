@@ -60,7 +60,7 @@ class OrchestratorAgent(BaseAgent):
         """
         # Initialilze with the default routing system prompt
         if not system_prompt_path:
-            prompt_file_name = 'orchestrator_system.txt'
+            prompt_file_name = 'orchestrator/orchestrator_system.txt'
             file_path = resources.files("h_adminsim.assets.prompts").joinpath(prompt_file_name)
             self.system_prompt = file_path.read_text()
         

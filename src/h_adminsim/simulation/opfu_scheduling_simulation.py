@@ -57,7 +57,7 @@ if TYPE_CHECKING:
 
 class OPFUSchedulingSimulation(OPSchedulingSimulation):
     HISTORY_KEYS = ('test_scheduling', 'test_cancel', 'test_reschedule')
-    REJECTION_PROMPT = 'opfu_schedule_patient_rejected_system.txt'
+    REJECTION_PROMPT = 'follow_up_visit_scheduling/opfu_schedule_patient_rejected_system.txt'
     NOT_FOUND_MESSAGE = "Sorry, we couldn't find your scheduled tests. Could you please check your details again (patient and doctor names)?"
 
     # Per-round wrappers that hand each negotiation agent the current round + the other party's last line

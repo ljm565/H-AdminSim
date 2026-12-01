@@ -89,7 +89,7 @@ class OutpatientFirstIntake(OutpatientTask):
         """
         if not self.use_supervisor:
             if not admin_staff_last_task_user_prompt_path:
-                prompt_file_name = 'opfv_intake_staff_task_user.txt'
+                prompt_file_name = 'first_visit_intake/opfv_intake_staff_task_user.txt'
                 file_path = resources.files("h_adminsim.assets.prompts").joinpath(prompt_file_name)
                 self.last_task_user_prompt = file_path.read_text()
             else:
@@ -414,10 +414,10 @@ class OutpatientFirstScheduling(OutpatientTask):
         self.scheduling_strategy = scheduling_strategy
         assert self.scheduling_strategy in ['reasoning', 'tool_calling'], \
             colorstr("red", 'Scheduling strategy must be either `reasoning` or `tool_calling`')
-        self.schedule_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('opfv_schedule_patient_system.txt'))
-        self.cancel_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('opfv_cancel_patient_system.txt'))
-        self.reschedule_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('opfv_reschedule_patient_system.txt'))
-        self.noshow_rebook_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('opfv_noshow_rebook_patient_system.txt'))
+        self.schedule_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('first_visit_scheduling/opfv_schedule_patient_system.txt'))
+        self.cancel_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('first_visit_scheduling/opfv_cancel_patient_system.txt'))
+        self.reschedule_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('first_visit_scheduling/opfv_reschedule_patient_system.txt'))
+        self.noshow_rebook_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('first_visit_scheduling/opfv_noshow_rebook_patient_system.txt'))
         self.patient_reasoning_kwargs = {'reasoning_effort': 'low'} if 'gpt-5' in self.patient_model.lower() else {}
         self.staff_reasoning_kwargs = {'reasoning_effort': 'low'} if 'gpt-5' in self.admin_staff_mas.get_agent(self.name).model.lower() else {}
 

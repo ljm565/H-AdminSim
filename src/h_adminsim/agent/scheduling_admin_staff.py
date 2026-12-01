@@ -166,9 +166,9 @@ class SchedulingAdminStaffAgent(BaseAgent):
         # =====================================================================================
         if not system_prompt_path:
             if self.target_task == 'first_visit_scheduling':
-                prompt_file_name = 'opfv_schedule_staff_system.txt'
+                prompt_file_name = 'first_visit_scheduling/opfv_schedule_staff_system.txt'
             elif self.target_task == 'follow_up_visit_scheduling':
-                prompt_file_name = 'opfu_schedule_staff_system.txt'
+                prompt_file_name = 'follow_up_visit_scheduling/opfu_schedule_staff_system.txt'
             file_path = resources.files("h_adminsim.assets.prompts").joinpath(prompt_file_name)
             self.system_prompt = file_path.read_text()
         
@@ -189,9 +189,9 @@ class SchedulingAdminStaffAgent(BaseAgent):
         # =====================================================================================
         if not scheduling_user_prompt_path:
             if self.target_task == 'first_visit_scheduling':
-                prompt_file_name = 'opfv_schedule_staff_reasoning.txt'
+                prompt_file_name = 'first_visit_scheduling/opfv_schedule_staff_reasoning.txt'
             elif self.target_task == 'follow_up_visit_scheduling':
-                prompt_file_name = 'opfu_schedule_staff_reasoning.txt'
+                prompt_file_name = 'follow_up_visit_scheduling/opfu_schedule_staff_reasoning.txt'
             file_path = resources.files("h_adminsim.assets.prompts").joinpath(prompt_file_name)
             self.scheduling_user_prompt_template = file_path.read_text()
         
@@ -211,7 +211,7 @@ class SchedulingAdminStaffAgent(BaseAgent):
         # Initialilze with the default tool calling prompt
         # =====================================================================================
         if not tool_calling_prompt_path:
-            prompt_file_name = 'opfvfu_schedule_staff_tool_calling.txt'
+            prompt_file_name = 'scheduling_common/opfvfu_schedule_staff_tool_calling.txt'
             file_path = resources.files("h_adminsim.assets.prompts").joinpath(prompt_file_name)
             self.tool_calling_prompt = file_path.read_text()
         
@@ -232,9 +232,9 @@ class SchedulingAdminStaffAgent(BaseAgent):
         # =====================================================================================
         if not sc_tool_calling_prompt_path:
             if self.target_task == 'first_visit_scheduling':
-                prompt_file_name = 'opfv_schedule_staff_sc_tool_calling.txt'
+                prompt_file_name = 'first_visit_scheduling/opfv_schedule_staff_sc_tool_calling.txt'
             elif self.target_task == 'follow_up_visit_scheduling':
-                prompt_file_name = 'opfu_schedule_staff_sc_tool_calling.txt'
+                prompt_file_name = 'follow_up_visit_scheduling/opfu_schedule_staff_sc_tool_calling.txt'
             file_path = resources.files("h_adminsim.assets.prompts").joinpath(prompt_file_name)
             self.sc_tool_calling_prompt = file_path.read_text()
         

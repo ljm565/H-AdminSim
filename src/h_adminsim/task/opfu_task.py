@@ -112,10 +112,10 @@ class OutpatientFollowUpScheduling(OutpatientTask):
         self.scheduling_strategy = scheduling_strategy
         assert self.scheduling_strategy in ['reasoning', 'tool_calling'], \
             colorstr("red", 'Scheduling strategy must be either `reasoning` or `tool_calling`')
-        self.schedule_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('opfu_schedule_patient_system.txt'))
-        self.cancel_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('opfu_cancel_patient_system.txt'))
-        self.reschedule_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('opfu_reschedule_patient_system.txt'))
-        self.noshow_rebook_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('opfu_noshow_rebook_patient_system.txt'))
+        self.schedule_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('follow_up_visit_scheduling/opfu_schedule_patient_system.txt'))
+        self.cancel_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('follow_up_visit_scheduling/opfu_cancel_patient_system.txt'))
+        self.reschedule_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('follow_up_visit_scheduling/opfu_reschedule_patient_system.txt'))
+        self.noshow_rebook_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('follow_up_visit_scheduling/opfu_noshow_rebook_patient_system.txt'))
         self.patient_reasoning_kwargs = {'reasoning_effort': 'low'} if 'gpt-5' in self.patient_model.lower() else {}
         self.staff_reasoning_kwargs = {'reasoning_effort': 'low'} if 'gpt-5' in self.admin_staff_mas.get_agent(self.name).model.lower() else {}
 

@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 
 class OPFVSchedulingSimulation(OPSchedulingSimulation):
     HISTORY_KEYS = ('scheduling', 'cancel', 'reschedule')
-    REJECTION_PROMPT = 'opfv_schedule_patient_rejected_system.txt'
+    REJECTION_PROMPT = 'first_visit_scheduling/opfv_schedule_patient_rejected_system.txt'
     NOT_FOUND_MESSAGE = "Sorry, we couldn't find a matching appointment. Could you please check your appointment details again?"
 
     def __init__(self,

@@ -652,11 +652,11 @@ class OPSchedulingSimulation(OPSimulation, ABC):
                 self.rejection_system_prompt_template = f.read()
 
         # Shared prompts driving the patient's reaction to a proposed schedule
-        self.natural_end_phrase = load_prompt('opfvfu_schedule_patient_satisfied_user.txt')
-        self.conceded_end_phrase = load_prompt('opfvfu_schedule_patient_conceded_user.txt')
-        self.unsatisfied_end_phrase = load_prompt('opfvfu_schedule_patient_unsatisfied_user.txt')
-        self.patient_evaluation_system_prompt = load_prompt('opfvfu_schedule_patient_evaluation_system.txt')
-        self.patient_schedule_evaluation_phrase = load_prompt('opfvfu_schedule_patient_evaluation_user.txt')
+        self.natural_end_phrase = load_prompt('scheduling_common/opfvfu_schedule_patient_satisfied_user.txt')
+        self.conceded_end_phrase = load_prompt('scheduling_common/opfvfu_schedule_patient_conceded_user.txt')
+        self.unsatisfied_end_phrase = load_prompt('scheduling_common/opfvfu_schedule_patient_unsatisfied_user.txt')
+        self.patient_evaluation_system_prompt = load_prompt('scheduling_common/opfvfu_schedule_patient_evaluation_system.txt')
+        self.patient_schedule_evaluation_phrase = load_prompt('scheduling_common/opfvfu_schedule_patient_evaluation_user.txt')
         self.end_phrase = "Thank you."
 
 

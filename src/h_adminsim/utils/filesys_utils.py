@@ -33,12 +33,21 @@ def bundled_prompt(name: str) -> str:
     Path of a prompt file shipped with H-AdminSim, e.g. for a policy's `Decision.negotiate(prompt_path)`.
 
     Args:
-        name (str): File name under ``h_adminsim/assets/prompts`` (e.g. ``staff_negotiation_policy_common_system.txt``).
+        name (str): The prompt's path under ``h_adminsim/assets/prompts`` (e.g.
+                    ``negotiation/staff_negotiation_policy_common_system.txt``), or just its file name (e.g.
+                    ``staff_negotiation_policy_common_system.txt``), looked up in the prompt folders, whose file names
+                    are unique.
 
     Returns:
-        str: The prompt's path.
+        str: The prompt's path (where it would be, for a name matching no single bundled prompt).
     """
-    return str(resources.files('h_adminsim.assets.prompts').joinpath(name))
+    root = resources.files('h_adminsim.assets.prompts')
+    path = root.joinpath(name)
+    if not path.is_file() and '/' not in name:
+        matches = [folder.joinpath(name) for folder in root.iterdir() if folder.is_dir() and folder.joinpath(name).is_file()]
+        if len(matches) == 1:
+            path = matches[0]
+    return str(path)
 
 
 

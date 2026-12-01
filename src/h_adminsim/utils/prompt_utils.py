@@ -10,7 +10,7 @@ def load_prompt(file_name: str) -> str:
     packaged template is byte-identical to the same text written as a Python literal.
 
     Args:
-        file_name (str): File name of the prompt inside the packaged prompt directory.
+        file_name (str): Path of the prompt inside the packaged prompt directory (``<task folder>/<file>.txt``).
 
     Returns:
         str: The prompt template text.
