@@ -7,7 +7,7 @@ from collections import defaultdict
 from decimal import Decimal, getcontext
 
 from h_adminsim.task.fhir_manager import FHIRManager
-from h_adminsim.registry.variables import SCHEDULE_STATUS
+from h_adminsim.registry.variables import SCHEDULE_STATUS, NOSHOW_REBOOK_STATUS
 from h_adminsim.utils import log, colorstr
 from h_adminsim.utils.fhir_utils import (
     get_all_test_info,
@@ -34,7 +34,8 @@ class HospitalEnvironment:
                  agent_test_data: dict,
                  fhir_url: Optional[str] = None,
                  fhir_max_connection_retries: int = 5,
-                 start_day_before: float = 3):
+                 start_day_before: float = 3,
+                 noshow: Optional[dict] = None):
         """
         Hospital state for a simulation: current time, patient schedules, waiting list, test capacity, FHIR cache.
 
@@ -43,10 +44,22 @@ class HospitalEnvironment:
             fhir_url (Optional[str], optional): FHIR server URL; None disables FHIR. Defaults to None.
             fhir_max_connection_retries (int, optional): Retries when FHIR appointments lag behind the local state. Defaults to 5.
             start_day_before (float, optional): Days before the start date at which the clock starts. Defaults to 3.
+            noshow (Optional[dict], optional): No-show model per visit type, ``{visit type: {'prob', 'rebook_prob',
+                                               'max_per_patient'}}``: a booking is missed with `prob` when the clock
+                                               reaches it, and its patient then calls to rebook with `rebook_prob`;
+                                               only ``first_visit`` is supported. None disables no-shows. Defaults to None.
+
+        Raises:
+            ValueError: If `noshow` names a visit type other than ``first_visit``.
         """
         # FHIR manager
         self.fhir_manager = FHIRManager(fhir_url) if fhir_url else None
-        
+
+        # No-show model
+        self.noshow = noshow or {}
+        if set(self.noshow) - {'first_visit'}:
+            raise ValueError(colorstr("red", f"No-shows are supported only for first visits, got {sorted(self.noshow)}."))
+
         # Basic
         getcontext().prec = 10
         self._epsilon = 1e-6
@@ -640,9 +653,70 @@ class HospitalEnvironment:
             self.update_patient_status()
 
     
+    def _draw_no_show(self, schedule: dict, new_status: str) -> bool:
+        """
+        Whether the patient misses a booking the clock has just reached (it was scheduled, its start has passed); if
+        so, mark it a no-show and draw whether the patient will call to rebook. Draws nothing without a no-show model
+        for the booking's visit type.
+
+        Args:
+            schedule (dict): A booking in `patient_schedules`.
+            new_status (str): The booking's status at the current time.
+
+        Returns:
+            bool: True if the booking was marked a no-show.
+        """
+        config = self.noshow.get(schedule.get('visit_type'))
+        if not config or not config['prob'] or schedule.get('is_virtual') \
+                or new_status == SCHEDULE_STATUS['scheduled'] \
+                or schedule.get('status', SCHEDULE_STATUS['scheduled']) != SCHEDULE_STATUS['scheduled']:
+            return False
+
+        missed = sum(1 for s in self.patient_schedules
+                     if s.get('patient') == schedule['patient'] and s.get('visit_type') == schedule['visit_type']
+                     and s.get('status') == SCHEDULE_STATUS['no_show'])
+        if missed >= config['max_per_patient'] or random.random() >= config['prob']:
+            return False
+
+        rebook = random.random() < config['rebook_prob']
+        schedule['status'] = SCHEDULE_STATUS['no_show']
+        schedule['no_show'] = {
+            'detected_at': self.current_time,
+            'rebook': NOSHOW_REBOOK_STATUS['pending'] if rebook else NOSHOW_REBOOK_STATUS['declined'],
+        }
+        log(f'{colorstr("[NO-SHOW]")}: {schedule["patient"]} missed the appointment with '
+            f'{schedule["attending_physician"]} on {schedule["date"]} {schedule["schedule"]} '
+            f'({"calls to rebook" if rebook else "does not rebook"}).')
+        return True
+
+
+    def pending_rebooks(self) -> list[int]:
+        """
+        Indices of the no-show bookings whose patient is yet to call to rebook, earliest appointment first.
+
+        Returns:
+            list[int]: Indices into `patient_schedules`.
+        """
+        idx = [i for i, s in enumerate(self.patient_schedules)
+               if s.get('status') == SCHEDULE_STATUS['no_show']
+               and s['no_show']['rebook'] == NOSHOW_REBOOK_STATUS['pending']]
+        return sorted(idx, key=lambda i: (self.patient_schedules[i]['date'], self.patient_schedules[i]['schedule'][0]))
+
+
+    def close_rebook(self, idx: int) -> None:
+        """
+        Record that the patient of the no-show booking at `idx` has made their rebooking call.
+
+        Args:
+            idx (int): Index into `patient_schedules`.
+        """
+        self.patient_schedules[idx]['no_show']['rebook'] = NOSHOW_REBOOK_STATUS['done']
+
+
     def update_patient_status(self) -> None:
         """
-        Update the status of each non-cancelled consultation and test from the current hospital time.
+        Update the status of each consultation and test from the current hospital time, drawing no-shows for the
+        bookings the clock has just reached; cancelled and missed bookings keep their status.
         """
         def _update_status(st_iso_time: Optional[str] = None, 
                            tr_iso_time: Optional[str] = None,
@@ -673,14 +747,17 @@ class HospitalEnvironment:
             if schedule.get('waiting_order', -1) < 0:
                 schedule['waiting_order'] = -1
 
-            if schedule.get('status') == SCHEDULE_STATUS['cancelled']:
+            if schedule.get('status') in (SCHEDULE_STATUS['cancelled'], SCHEDULE_STATUS['no_show']):
                 continue
-            
+
             # To avoid None case of follow-up appointment
             if schedule.get('schedule'):
                 tmp_st_iso_time = get_iso_time(schedule['schedule'][0], date=schedule['date'], utc_offset=self._utc_offset)
                 tmp_tr_iso_time = get_iso_time(schedule['schedule'][-1], date=schedule['date'], utc_offset=self._utc_offset)
-                schedule['status'] = _update_status(tmp_st_iso_time, tmp_tr_iso_time)
+                status = _update_status(tmp_st_iso_time, tmp_tr_iso_time)
+                if self._draw_no_show(schedule, status):
+                    continue
+                schedule['status'] = status
             else:
                 schedule['status'] = _update_status(is_not_yet=True)
 

@@ -23,6 +23,9 @@ schedule_task:
     scheduling_strategy: tool_calling   # ['reasoning', 'tool_calling']
     opfv_schedule_cancellation_prob: 0.1    # First-visit scheduling cancellation prob.
     opfv_request_early_schedule_prob: 0.15  # First-visit scheduling rescheduling prob.
+    opfv_noshow_prob: 0.02                  # First-visit no-show prob., drawn when the clock reaches the appointment
+    opfv_noshow_rebook_prob: 0.5            # Prob. that a patient who missed a first visit calls to rebook
+    opfv_noshow_max_per_patient: 1          # First visits a patient may miss
     opfu_schedule_cancellation_prob: 0.05   # Follow-up-visit scheduling cancellation prob.
     opfu_request_early_schedule_prob: 0.075  # Follow-up-visit scheduling rescheduling prob.
     policy_config:                          # Follow-up scheduling policy files, in priority order (`builtin:<name>` = a config shipped with h_adminsim, or a file path); omit -> staff never negotiates, nothing restricted

@@ -26,6 +26,12 @@ SCHEDULE_STATUS = {
     'completed': 'completed',
     'cancelled': 'cancelled',
     'not_yet': 'not_yet',
+    'no_show': 'no_show',
+}
+NOSHOW_REBOOK_STATUS = {        # A no-show booking's rebooking call: yet to come, never made, or simulated
+    'pending': 'pending',
+    'declined': 'declined',
+    'done': 'done',
 }
 HALF_DAY_BOUNDARY_HOUR = 12.0
 HALF_DAY_ALIASES = {

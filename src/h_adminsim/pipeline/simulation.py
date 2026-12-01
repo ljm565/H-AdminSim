@@ -8,11 +8,11 @@ from decimal import Decimal, getcontext
 from h_adminsim.task.op_task import OutpatientTask
 from h_adminsim.task.opfv_task import OutpatientFirstIntake, OutpatientFirstScheduling
 from h_adminsim.task.opfu_task import OutpatientFollowUpScheduling
-from h_adminsim.utils import colorstr, log
-from h_adminsim.registry.variables import SCHEDULE_STATUS
 from h_adminsim.task.fhir_manager import FHIRManager
 from h_adminsim.tools.data_converter import DataConverter
 from h_adminsim.environment.hospital import HospitalEnvironment
+from h_adminsim.registry.variables import SCHEDULE_STATUS, NOSHOW_REBOOK_STATUS
+from h_adminsim.utils import colorstr, log
 from h_adminsim.utils.filesys_utils import json_load, json_save_fast, get_files
 from h_adminsim.utils.common_utils import (
     get_iso_time,
@@ -70,6 +70,10 @@ class Simulator:
         self.task = self._init_task(task)
         self.random_seed = random_seed
         self.max_patients = max_patients
+
+        # First-visit no-shows, drawn by the environment and rebooked through the first-visit scheduling task
+        fv_task = self.task.get('first_visit_scheduling')
+        self.noshow = {'first_visit': fv_task.noshow} if fv_task is not None and fv_task.noshow['prob'] else None
 
 
     def _env_setup(self, random_seed: int, resume: bool) -> None:
@@ -202,11 +206,15 @@ class Simulator:
                 ready.append(pending.pop(name))
                 continue
 
-            # In flight: scheduled or in_progress, awaiting time advance
-            if any(s.get('status') != SCHEDULE_STATUS['cancelled'] for s in entries):
+            # In flight: scheduled or in_progress, awaiting time advance, or missed with the rebooking call yet to come
+            if any(s.get('status') not in (SCHEDULE_STATUS['cancelled'], SCHEDULE_STATUS['no_show'])
+                   or (s.get('status') == SCHEDULE_STATUS['no_show']
+                       and s['no_show']['rebook'] == NOSHOW_REBOOK_STATUS['pending'])
+                   for s in entries):
                 continue
 
-            # Drop: all entries cancelled, or first-visit was processed but produced no schedule (error occurred case)
+            # Drop: all entries cancelled or missed without a new booking, or first-visit was processed but produced
+            # no schedule (error occurred case)
             if entries or name in processed_first_patients:
                 pending.pop(name)
 
@@ -541,6 +549,35 @@ class Simulator:
             agent_results[Simulator.VIRTUAL_FIRST_VISIT_KEY] = virtual_first_visits
 
 
+    def _rebook_no_show(self,
+                        idx: int,
+                        first_data: dict,
+                        agent_simulation_data: dict,
+                        agent_results: dict,
+                        environment: HospitalEnvironment,
+                        verbose: bool = False) -> None:
+        """
+        Simulate the rebooking call of the patient who missed the first visit at `idx`, append its result to the
+        first-visit scheduling results, and close the request. Like a cancellation, the call is an event, not a visit.
+
+        Args:
+            idx (int): Index of the no-show booking in `environment.patient_schedules`.
+            first_data (dict): `patient_name -> (gt, test_data)` of the first-visit patients.
+            agent_simulation_data (dict): Static simulation data; its doctor schedules are updated in place.
+            agent_results (dict): Columnar results; mutated in place.
+            environment (HospitalEnvironment): Hospital environment.
+            verbose (bool, optional): Whether to print detailed logs. Defaults to False.
+        """
+        task = self.task['first_visit_scheduling']
+        patient = environment.patient_schedules[idx]['patient']
+        result = task(first_data[patient], agent_simulation_data, agent_results, environment, verbose, noshow_idx=idx)
+        environment.close_rebook(idx)
+
+        agent_results.setdefault(task.name, init_result_dict())
+        for k in result:
+            agent_results[task.name][k] += result[k]
+
+
     def run(self,
             simulation_data_path: str,
             output_dir: str,
@@ -584,7 +621,8 @@ class Simulator:
                     agent_simulation_data,
                     self.fhir_url,
                     self.fhir_max_connection_retries,
-                    self.simulation_start_day_before
+                    self.simulation_start_day_before,
+                    noshow=self.noshow,
                 )
                 basename = os.path.splitext(os.path.basename(path))[0]
                 save_path = os.path.join(output_dir, f'{basename}_result.json')
@@ -599,6 +637,7 @@ class Simulator:
                 # Data per patient
                 index = 0
                 first_queue = [x for x in agent_simulation_data['agent_data'] if x[0]['visit_type'] == 'first_visit']
+                first_data = {gt['patient']: (gt, test_data) for gt, test_data in first_queue}
                 pending = dict(agent_simulation_data.get('_pending_followups', {}))
                 ready = list(agent_simulation_data.get('_ready_followups', []))
                 processed_first_patients = set(done_patients.get('first_visit_scheduling', set()))
@@ -606,8 +645,14 @@ class Simulator:
                 visits = {'first_visit': {'done': 0, 'total': len(first_queue)},
                           'follow_up_visit': {'done': 0, 'total': len(pending) + len(ready)}}
 
-                while first_queue or ready or pending:
+                while True:
                     Simulator._promote_eligible_followups(pending, ready, environment, processed_first_patients)
+
+                    # A patient who missed their first visit calls to rebook before the next patient comes in
+                    rebooks = environment.pending_rebooks()
+                    if rebooks:
+                        self._rebook_no_show(rebooks[0], first_data, agent_simulation_data, agent_results, environment, verbose)
+                        continue
 
                     if not first_queue and not ready:
                         if pending and Simulator._advance_for_pending(pending, environment):

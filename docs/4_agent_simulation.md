@@ -34,6 +34,9 @@ outpatient_intake:
     intake_max_inference: 5
 schedule_task:
     scheduling_strategy: tool_calling   # ['llm', 'tool_calling']
+    opfv_noshow_prob: 0.02
+    opfv_noshow_rebook_prob: 0.5
+    opfv_noshow_max_per_patient: 1
 ```
 > * `seed`: Random seed used for reproducibility.
 > * `supervisor_model`: LLM model used for the supervisor agent (intake task only).
@@ -49,6 +52,9 @@ schedule_task:
 > * `outpatient_intake`.`use_supervisor`: Whether to use a supervisor agent for intake tasks.
 > * `outpatient.intake_max_inference`: Maximum number dialogue rounds (e.g., 5 rounds == 10 turns)
 > * `schedule_task`.`scheduling_strategy`: Strategy for scheduling ('llm' or 'tool_calling').
+> * `schedule_task`.`opfv_noshow_prob`: Probability that a patient misses a first visit, drawn when the simulation clock reaches the appointment (the booking becomes `no_show`; its slot stays used).
+> * `schedule_task`.`opfv_noshow_rebook_prob`: Probability that a patient who missed a first visit calls to book a new one. The call is simulated as a scheduling dialogue right away, under the preference the missed booking met; the patient's follow-up waits for the new visit, and is dropped if the patient never rebooks.
+> * `schedule_task`.`opfv_noshow_max_per_patient`: First visits one patient may miss.
 
 
 &nbsp;
