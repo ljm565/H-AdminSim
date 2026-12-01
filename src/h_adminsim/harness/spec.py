@@ -2,31 +2,31 @@ import sys
 import json
 import inspect
 from importlib import resources
-from dataclasses import MISSING, fields, is_dataclass
 from typing import Any, Optional, Union
+from dataclasses import MISSING, fields, is_dataclass
 
 from h_adminsim.registry.harness import (
+    HARNESS_CODE_MODULES,
     HARNESS_CODE_FORBIDDEN_NAMES,
     HARNESS_CODE_H_ADMINSIM_NAMES,
-    HARNESS_CODE_MODULES,
     HARNESS_SYSTEM_PROMPT,
 )
 from h_adminsim.registry.policy import (
     POLICY_HOOKS,
     POLICY_ACTIONS,
+    POLICY_ASSET_PREFIX,
+    POLICY_BUILTIN_METRIC_IDS,
+    POLICY_CONFIG_API_VERSION,
     POLICY_SUPPORTED_OBJECTIVES,
     POLICY_RESERVED_RECORD_KEYS,
-    POLICY_CONFIG_API_VERSION,
     POLICY_REQUIRES_PATIENT_PREFIX,
     POLICY_REQUIRES_METRIC_PREFIX,
-    POLICY_BUILTIN_METRIC_IDS,
-    POLICY_ASSET_PREFIX,
 )
-from h_adminsim.policy.base import Policy, Decision
-from h_adminsim.policy.context import RestrictContext, ReviewContext, PatientView, MetricView
-from h_adminsim.policy.stack import PolicyStack
 from h_adminsim.policy.metric import Metric
+from h_adminsim.policy.stack import PolicyStack
+from h_adminsim.policy.base import Policy, Decision
 from h_adminsim.policy.evaluation import Evaluation, RunData
+from h_adminsim.policy.context import RestrictContext, ReviewContext, PatientView, MetricView
 from h_adminsim.policy.registry import registered_policies
 from h_adminsim.policy.builder import builtin_policy_config_dir, load_policy_config
 from h_adminsim.tools.negotiation_metrics import NegotiationMetrics

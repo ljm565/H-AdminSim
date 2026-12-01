@@ -1,10 +1,10 @@
 import re
-from collections import Counter
 from dataclasses import fields
+from collections import Counter
 from typing import Any, Optional
 
-from h_adminsim.registry.harness import HARNESS_DESCRIBE_MAX_VALUES
 from h_adminsim.registry.policy import POLICY_BUILTIN_METRIC_IDS
+from h_adminsim.registry.harness import HARNESS_DESCRIBE_MAX_VALUES
 from h_adminsim.policy.context import RestrictContext, ReviewContext
 from h_adminsim.harness.report import summarize_values
 from h_adminsim.harness.samples import sample_contexts

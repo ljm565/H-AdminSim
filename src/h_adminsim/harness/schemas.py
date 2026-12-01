@@ -1,11 +1,11 @@
 from typing import Any, Optional
-
 from pydantic import BaseModel, Field
 
 
 
 class ApiSpecRequest(BaseModel):
     include_examples: bool = Field(True, description="Include the built-in policies' full source code as examples.")
+
 
 
 class TemplateRequest(BaseModel):
@@ -15,15 +15,18 @@ class TemplateRequest(BaseModel):
     params: dict[str, Any] = Field({}, description='Parameters with default values (bool, int, float or str).')
 
 
+
 class MetricTemplateRequest(BaseModel):
     class_name: str = Field(..., description="Metric class name, e.g. 'TestDaySpread'.")
     requires: list[str] = Field([], description="What `compute` reads: 'patient.<field>' / 'metric.<id>'.")
     params: dict[str, Any] = Field({}, description='Parameters with default values (bool, int, float or str).')
 
 
+
 class EvaluationTemplateRequest(BaseModel):
     class_name: str = Field(..., description="Evaluation class name, e.g. 'UrgentWaitCheck'.")
     params: dict[str, Any] = Field({}, description='Parameters with default values (bool, int, float or str).')
+
 
 
 class SaveRequest(BaseModel):
@@ -40,14 +43,17 @@ class SaveRequest(BaseModel):
     overwrite: bool = Field(False, description='Replace existing files: files you saved in this conversation, or others once the user agreed.')
 
 
+
 class ReadRequest(BaseModel):
     file_name: str = Field(..., description='A file name from `list_policies`.')
+
 
 
 class ValidatePolicyRequest(BaseModel):
     file_name: str = Field(..., description='Python file name from `list_policies`.')
     class_name: Optional[str] = Field(None, description="Policy class (default: the file's only Policy subclass).")
     params: dict[str, Any] = Field({}, description='Parameters to build the policy with.')
+
 
 
 class ValidateConfigRequest(BaseModel):

@@ -1,19 +1,18 @@
 import os
 import ast
+import yaml
 import inspect
 import importlib
 from typing import Union
-
-import yaml
 
 from h_adminsim.policy.builder import _config_paths, _resolve_file_source
 from h_adminsim.registry.errors import PolicyError
 from h_adminsim.registry.policy import POLICY_FILE_PREFIX
 from h_adminsim.registry.harness import (
+    HARNESS_CODE_MODULES,
     HARNESS_CODE_FORBIDDEN_ATTRS,
     HARNESS_CODE_FORBIDDEN_NAMES,
     HARNESS_CODE_H_ADMINSIM_NAMES,
-    HARNESS_CODE_MODULES,
 )
 
 _REASON = "policy code may not reach the environment, files, the network or other processes"
@@ -32,6 +31,7 @@ def _allowed_module(name: str) -> bool:
         bool: Whether it is allowed.
     """
     return any(name == m or name.startswith(f'{m}.') for m in HARNESS_CODE_MODULES)
+
 
 
 def _import_issues(node: Union[ast.Import, ast.ImportFrom]) -> list[str]:
@@ -67,6 +67,7 @@ def _import_issues(node: Union[ast.Import, ast.ImportFrom]) -> list[str]:
                 and alias.name not in HARNESS_CODE_H_ADMINSIM_NAMES:
             issues.append(f"`{alias.name}` is not part of the policy API policy code may import")
     return issues
+
 
 
 def check_code(source: str, filename: str = '<policy>') -> list[tuple[int, str]]:
@@ -116,6 +117,7 @@ def check_code(source: str, filename: str = '<policy>') -> list[tuple[int, str]]
     return sorted(set(found))
 
 
+
 def config_code_files(paths: Union[str, os.PathLike, list]) -> list[str]:
     """
     The user code files policy configs load (`file:` sources of their policies, metrics and evaluations), read from
@@ -149,6 +151,7 @@ def config_code_files(paths: Union[str, os.PathLike, list]) -> list[str]:
                     if file not in files:
                         files.append(file)
     return files
+
 
 
 def config_code_issues(paths: Union[str, os.PathLike, list]) -> list[dict]:

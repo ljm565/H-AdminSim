@@ -6,19 +6,18 @@ are named by bare file names, so the LLM cannot reach other paths. Run it with t
 (or ``python -m h_adminsim.harness.server``).
 """
 import os
+import uvicorn
 import argparse
 from typing import Optional
 from dotenv import load_dotenv, find_dotenv
-
-import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from h_adminsim.registry.harness import (
-    HARNESS_DEFAULT_POLICY_DIR,
     HARNESS_CHAT_ID_HEADERS,
-    HARNESS_SERVER_DESCRIPTION,
     HARNESS_TOOL_DESCRIPTIONS,
+    HARNESS_SERVER_DESCRIPTION,
+    HARNESS_DEFAULT_POLICY_DIR,
 )
 from h_adminsim.harness.report import Report
 from h_adminsim.harness.schemas import (
@@ -119,8 +118,7 @@ def create_app(agent_data_path: str,
         Returns:
             dict: ``{'markdown'}``: the reference.
         """
-        return {'markdown': policy_api_spec(agent_data_path=agent_data_path, include_sources=body.include_examples,
-                                            sample_dir=policy_dir)}
+        return {'markdown': policy_api_spec(agent_data_path=agent_data_path, include_sources=body.include_examples, sample_dir=policy_dir)}
 
 
     @app.post('/describe_data', operation_id='describe_data', description=HARNESS_TOOL_DESCRIPTIONS['describe_data'])

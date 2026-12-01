@@ -5,9 +5,9 @@ from typing import Iterable
 
 from h_adminsim.registry.harness import (
     HARNESS_PROMPT_KEYS,
-    HARNESS_PROMPT_SCHEDULE_KEYS,
     HARNESS_PROMPT_ACCEPT_TAG,
     HARNESS_PROMPT_CLOSE_TAGS,
+    HARNESS_PROMPT_SCHEDULE_KEYS,
     HARNESS_REFERENCE_PROMPTS,
 )
 from h_adminsim.utils.filesys_utils import bundled_prompt

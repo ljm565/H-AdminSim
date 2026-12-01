@@ -6,8 +6,8 @@ from typing import Iterable, Optional
 
 from h_adminsim.registry.harness import (
     HARNESS_TEMPLATE_DIR,
-    HARNESS_POLICY_TEMPLATE,
     HARNESS_HOOK_TEMPLATES,
+    HARNESS_POLICY_TEMPLATE,
     HARNESS_METRIC_TEMPLATE,
     HARNESS_EVALUATION_TEMPLATE,
 )
@@ -15,8 +15,8 @@ from h_adminsim.registry.policy import (
     POLICY_HOOKS,
     POLICY_FILE_PREFIX,
     POLICY_CONFIG_API_VERSION,
-    POLICY_REQUIRES_PATIENT_PREFIX,
     POLICY_REQUIRES_METRIC_PREFIX,
+    POLICY_REQUIRES_PATIENT_PREFIX,
 )
 
 # Names each hook's code imports: (from h_adminsim.policy, from typing)
