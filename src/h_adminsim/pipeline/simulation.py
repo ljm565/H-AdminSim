@@ -28,6 +28,7 @@ from h_adminsim.utils.common_utils import (
 
 class Simulator:
     VIRTUAL_FIRST_VISIT_KEY = '_virtual_first_visit'
+    NOSHOW_TASKS = {'first_visit': 'first_visit_scheduling', 'follow_up_visit': 'follow_up_visit_scheduling'}
 
 
     def __init__(self,
@@ -71,9 +72,9 @@ class Simulator:
         self.random_seed = random_seed
         self.max_patients = max_patients
 
-        # First-visit no-shows, drawn by the environment and rebooked through the first-visit scheduling task
-        fv_task = self.task.get('first_visit_scheduling')
-        self.noshow = {'first_visit': fv_task.noshow} if fv_task is not None and fv_task.noshow['prob'] else None
+        # No-shows per visit type, drawn by the environment and rebooked through that visit type's scheduling task
+        self.noshow = {visit_type: self.task[name].noshow for visit_type, name in Simulator.NOSHOW_TASKS.items()
+                       if name in self.task and self.task[name].noshow['prob']}
 
 
     def _env_setup(self, random_seed: int, resume: bool) -> None:
@@ -447,8 +448,10 @@ class Simulator:
             preds = [x for y in agent_results['follow_up_visit_scheduling']['pred'] for x in (y if isinstance(y, list) or isinstance(y, tuple) else [y])]
             for status, pred in zip(statuses, preds):
                 if status and 'status' in pred and pred['status'] != SCHEDULE_STATUS['cancelled']:
-                    # Resume test-device schedule for follow-up patients
+                    # Resume test-device schedule for follow-up patients (tests freed after a no-show stay free)
                     for entry in pred.get('test') or []:
+                        if entry.get('status') == SCHEDULE_STATUS['cancelled']:
+                            continue
                         device, date, slot = entry['device'], entry['date'], entry['schedule']
                         dev_schedule = device_to_schedule[device]
                         dev_schedule[date].append(slot)
@@ -551,26 +554,28 @@ class Simulator:
 
     def _rebook_no_show(self,
                         idx: int,
-                        first_data: dict,
+                        patient_data: dict,
                         agent_simulation_data: dict,
                         agent_results: dict,
                         environment: HospitalEnvironment,
                         verbose: bool = False) -> None:
         """
-        Simulate the rebooking call of the patient who missed the first visit at `idx`, append its result to the
-        first-visit scheduling results, and close the request. Like a cancellation, the call is an event, not a visit.
+        Simulate the rebooking call of the patient who missed the booking at `idx` (through its visit type's scheduling
+        task), append its result to that task's results, and close the request. Like a cancellation, the call is an
+        event, not a visit.
 
         Args:
             idx (int): Index of the no-show booking in `environment.patient_schedules`.
-            first_data (dict): `patient_name -> (gt, test_data)` of the first-visit patients.
-            agent_simulation_data (dict): Static simulation data; its doctor schedules are updated in place.
+            patient_data (dict): `{visit type: {patient_name: (gt, test_data)}}` of the run's patients.
+            agent_simulation_data (dict): Static simulation data; its doctor / test schedules are updated in place.
             agent_results (dict): Columnar results; mutated in place.
             environment (HospitalEnvironment): Hospital environment.
             verbose (bool, optional): Whether to print detailed logs. Defaults to False.
         """
-        task = self.task['first_visit_scheduling']
-        patient = environment.patient_schedules[idx]['patient']
-        result = task(first_data[patient], agent_simulation_data, agent_results, environment, verbose, noshow_idx=idx)
+        missed = environment.patient_schedules[idx]
+        task = self.task[Simulator.NOSHOW_TASKS[missed['visit_type']]]
+        data_pair = patient_data[missed['visit_type']][missed['patient']]
+        result = task(data_pair, agent_simulation_data, agent_results, environment, verbose, noshow_idx=idx)
         environment.close_rebook(idx)
 
         agent_results.setdefault(task.name, init_result_dict())
@@ -637,9 +642,12 @@ class Simulator:
                 # Data per patient
                 index = 0
                 first_queue = [x for x in agent_simulation_data['agent_data'] if x[0]['visit_type'] == 'first_visit']
-                first_data = {gt['patient']: (gt, test_data) for gt, test_data in first_queue}
                 pending = dict(agent_simulation_data.get('_pending_followups', {}))
                 ready = list(agent_simulation_data.get('_ready_followups', []))
+                patient_data = {   # For the no-show rebooking calls
+                    'first_visit': {gt['patient']: (gt, test_data) for gt, test_data in first_queue},
+                    'follow_up_visit': {gt['patient']: (gt, test_data) for gt, test_data in [*pending.values(), *ready]},
+                }
                 processed_first_patients = set(done_patients.get('first_visit_scheduling', set()))
                 total = len(first_queue) + len(pending) + len(ready)
                 visits = {'first_visit': {'done': 0, 'total': len(first_queue)},
@@ -648,10 +656,10 @@ class Simulator:
                 while True:
                     Simulator._promote_eligible_followups(pending, ready, environment, processed_first_patients)
 
-                    # A patient who missed their first visit calls to rebook before the next patient comes in
+                    # A patient who missed their booking calls to rebook before the next patient comes in
                     rebooks = environment.pending_rebooks()
                     if rebooks:
-                        self._rebook_no_show(rebooks[0], first_data, agent_simulation_data, agent_results, environment, verbose)
+                        self._rebook_no_show(rebooks[0], patient_data, agent_simulation_data, agent_results, environment, verbose)
                         continue
 
                     if not first_queue and not ready:

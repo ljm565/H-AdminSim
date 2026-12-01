@@ -388,16 +388,7 @@ class OutpatientFirstScheduling(OutpatientTask):
             scheduling_strategy (str, optional): ``'reasoning'`` or ``'tool_calling'``. Defaults to 'tool_calling'.
             max_retries (int, optional): Retries of a failed LLM simulation. Defaults to 8.
             patient_vllm_endpoint (Optional[str], optional): vLLM endpoint of the patient model. Defaults to None.
-
-        Raises:
-            ValueError: If a no-show probability is outside [0, 1] or `noshow_max_per_patient` is below 1.
         """
-        if not (0 <= noshow_prob <= 1 and 0 <= noshow_rebook_prob <= 1):
-            raise ValueError(f'No-show probabilities must be in [0, 1], got noshow_prob={noshow_prob}, '
-                             f'noshow_rebook_prob={noshow_rebook_prob}.')
-        if noshow_max_per_patient < 1:
-            raise ValueError(f'noshow_max_per_patient must be at least 1, got {noshow_max_per_patient}.')
-
         super().__init__()
 
         # Initialize variables
@@ -412,7 +403,7 @@ class OutpatientFirstScheduling(OutpatientTask):
         # Scheduling parameters
         self.schedule_cancellation_prob = schedule_cancellation_prob
         self.request_early_schedule_prob = request_early_schedule_prob
-        self.noshow = {'prob': noshow_prob, 'rebook_prob': noshow_rebook_prob, 'max_per_patient': noshow_max_per_patient}
+        self.noshow = self.noshow_config(noshow_prob, noshow_rebook_prob, noshow_max_per_patient)
         self.preference_rejection_prob = preference_rejection_prob
         self.preference_rejection_prob_decay = preference_rejection_prob_decay
 

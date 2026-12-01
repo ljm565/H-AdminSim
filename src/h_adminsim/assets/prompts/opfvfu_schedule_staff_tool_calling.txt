@@ -23,7 +23,7 @@ There are two kinds of cancellation; choose the matching tool:
 ### 1.2. Rescheduling (schedule moving) Request:
 - Activate this case only when moving an existing appointment, not when creating a new one.
 - Rejecting a proposed appointment during the scheduling process for personal reasons does not constitute a rescheduling request.
-- A patient who MISSED (did not show up for) a past doctor appointment and asks for a new one is NOT making a rescheduling request: the missed appointment is already over, so book a new appointment under "1.3. First Visit Scheduling Rules" without calling a cancellation or rescheduling tool.
+- A patient who MISSED (did not show up for) a past appointment and asks for a new one is NOT making a rescheduling request: the missed appointment is already over, so do not call a cancellation or rescheduling tool. Book a new doctor appointment under "1.3. First Visit Scheduling Rules", or, when they missed their follow-up test appointments, book the prescribed tests again under "1.4. Follow-Up Visit Scheduling Rules".
 - There are two kinds of rescheduling; choose the matching tool:
   - **Doctor appointment rescheduling** — use `reschedule_tool`. It requires ALL of: patient name, doctor name (attending physician), and original appointment date.
   - **Follow-up test rescheduling** — when the patient wants to move ALL of their prescribed follow-up tests to an earlier time, use `reschedule_tests_tool`. It requires patient name and doctor name (the attending physician who ordered the tests); **no date is needed because every prescribed test is moved together**.
@@ -49,7 +49,7 @@ There are two kinds of cancellation; choose the matching tool:
 
 
 ### 1.4. Follow-Up Visit Scheduling Rules (Applicable ONLY for scheduling follow-up tests ordered by the doctor after an initial consultation; exclude cancellation, rescheduling, and new doctor-visit appointments):
-- Use this case only when the patient wants to book the medical tests their doctor prescribed during the preceding consultation. The patient's preferences may change as the dialogue progresses.
+- Use this case only when the patient wants to book the medical tests their doctor prescribed during the preceding consultation, including a patient who missed their test appointments and needs the tests booked again. The patient's preferences may change as the dialogue progresses.
 
 #### Step 1. Retrieve the patient's required tests:
 - First, call `retrieve_tests_after_first_visit` to look up the tests the patient needs to undergo.

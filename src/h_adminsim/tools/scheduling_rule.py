@@ -428,6 +428,67 @@ class SchedulingRule:
         return doctor_info
 
 
+    def release_missed_schedule(self,
+                                doctor_info: dict,
+                                test_device_information: dict,
+                                missed_schedule: dict) -> dict:
+        """
+        Free the appointments of a missed (no-show) follow-up booking that have not started yet, in the schedule stores
+        and the FHIR system, once the patient calls to rebook; the started ones stay held as missed. A released test is
+        marked cancelled, and a released consultation moves to ``missed_schedule['no_show']['released_consultation']``.
+
+        Args:
+            doctor_info (dict): The doctor information containing schedules.
+            test_device_information (dict): Test device information containing device schedules.
+            missed_schedule (dict): The no-show follow-up booking; updated in place.
+
+        Returns:
+            dict: Updated doctor information.
+        """
+        now, offset = self.environment.current_time, self.environment._utc_offset
+
+        # Tests still ahead
+        device_to_schedule = {device: info['schedule'] for _, tests in test_device_information.items() for test in tests for device, info in test['devices'].items()}
+        released_tests = []
+        for entry in missed_schedule.get('test') or []:
+            device, date, slot = entry['device'], entry['date'], entry['schedule']
+            if slot and compare_iso_time(get_iso_time(slot[0], date, utc_offset=offset), now):
+                if slot in device_to_schedule.get(device, {}).get(date, []):
+                    device_to_schedule[device][date].remove(slot)
+                entry['status'] = SCHEDULE_STATUS['cancelled']
+                released_tests.append(entry)
+
+        # The follow-up consultation, when booked in range and still ahead
+        consultation = None
+        if missed_schedule.get('schedule') and \
+                compare_iso_time(get_iso_time(missed_schedule['schedule'][0], missed_schedule['date'], utc_offset=offset), now):
+            doctor, date, time = missed_schedule['attending_physician'], missed_schedule['date'], missed_schedule['schedule']
+            doctor_info[doctor]['schedule'][date].remove(time)
+            consultation = {'date': date, 'schedule': time}
+
+        # Remove from FHIR
+        if self.fhir_integration and (released_tests or consultation):
+            data = {'metadata': deepcopy(self._metadata),
+                    'department': deepcopy(self._department_data),
+                    'information': {**deepcopy(missed_schedule), 'test': deepcopy(released_tests)}}
+            fhir_appointments = DataConverter.get_fhir_test_appointments(data)
+            if consultation:
+                fhir_appointments.append(DataConverter.get_fhir_appointment(data=data))
+            for fhir_appointment in fhir_appointments:
+                self.environment.delete_fhir({'Appointment': fhir_appointment})
+
+        # The released consultation no longer counts as the doctor's booking
+        if consultation:
+            missed_schedule['no_show']['released_consultation'] = consultation
+            missed_schedule['date'], missed_schedule['schedule'] = None, None
+            self.environment.booking_num[missed_schedule['attending_physician']] -= 1
+        missed_schedule['no_show']['released_at'] = now
+        log(f'{colorstr("[NO-SHOW RELEASED]")}: {missed_schedule["patient"]}: {len(released_tests)} test(s)'
+            f'{" and the consultation" if consultation else ""} freed.')
+
+        return doctor_info
+
+
     def _unavailable_windows(self, unavailable: Optional[dict] = None) -> tuple:
         """
         Split a normalized unavailability into the pieces the slot search needs.
@@ -1460,7 +1521,8 @@ def create_tools(rule: SchedulingRule,
         Retrieve the follow-up tests prescribed immediately after a completed first physician visit.
 
         Use this tool only when scheduling newly prescribed diagnostic tests and
-        their corresponding follow-up physician visit after the initial consultation.
+        their corresponding follow-up physician visit after the initial consultation,
+        including booking them again for a patient who missed their test appointments.
         Do not use this tool for routine appointment retrieval, or rescheduling existing test appointments.
 
         Args:

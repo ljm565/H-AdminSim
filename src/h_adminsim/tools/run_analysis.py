@@ -26,8 +26,8 @@ DEFAULT_WINDOW = {'horizon_days': CapacityProtectionPolicy.horizon_days,
 
 
 def _is_patient_row(gt) -> bool:
-    """Whether a follow-up result row is a patient's booking (not a rescheduling or cancellation event)."""
-    return isinstance(gt, dict) and not ({'reschedule', 'cancel'} & set(gt))
+    """Whether a follow-up result row is a patient's booking (not a rescheduling, cancellation or no-show rebooking event)."""
+    return isinstance(gt, dict) and not ({'reschedule', 'cancel', 'rebook'} & set(gt))
 
 
 
@@ -81,8 +81,10 @@ def replay_bookings(preds: Iterable[dict],
 
     A cancelled booking keeps only its cancellation time (`last_updated_time` is overwritten on cancel), so its slots
     are held from its position until the hospital clock (the latest `last_updated_time` of a live booking so far)
-    reaches that time, then released before the next booking. Slots are reference-counted, so a release never frees
-    a slot another live booking or the initial schedule still holds.
+    reaches that time, then released before the next booking. A missed (no-show) booking whose patient called to
+    rebook releases the same way, at `no_show.released_at`, only its tests freed then (marked cancelled); its missed
+    tests stay held. Slots are reference-counted, so a release never frees a slot another live booking or the initial
+    schedule still holds.
 
     Args:
         preds (Iterable[dict]): Final predictions in stored (processing) order.
@@ -99,13 +101,17 @@ def replay_bookings(preds: Iterable[dict],
     holds = {d: Counter() for d in axis}
     pending, clock = [], None                   # pending: (cancel time, device, slots)
     for fp in preds:
-        added = {}
+        added, released = {}, {}
+        released_at = (fp.get('no_show') or {}).get('released_at')
         for t in (fp.get('test') or []):
             dev, date, sch = t.get('device'), t.get('date'), t.get('schedule')
             if not (dev and date and sch) or dev not in axis or date not in axis[dev][0]:
                 continue
             off = axis[dev][0][date]
-            added.setdefault(dev, []).extend(off + i for i in convert_time_to_segment(start_hour, end_hour, time_unit, sch))
+            slots = [off + i for i in convert_time_to_segment(start_hour, end_hour, time_unit, sch)]
+            added.setdefault(dev, []).extend(slots)
+            if released_at and t.get('status') == 'cancelled':
+                released.setdefault(dev, []).extend(slots)
         if not added:
             continue
         cancelled = fp.get('status') == 'cancelled'
@@ -132,6 +138,8 @@ def replay_bookings(preds: Iterable[dict],
 
         if cancelled and at:
             pending.extend((at, dev, slots) for dev, slots in added.items())
+        elif released:
+            pending.extend((released_at, dev, slots) for dev, slots in released.items())
         yield fp, freed, added
 
 

@@ -15,6 +15,7 @@ from h_adminsim.registry.variables import SCHEDULE_STATUS
 from h_adminsim.registry.phrases import OPFU_PREFERENCE_PHRASE_PATIENT
 from h_adminsim.utils import colorstr, log
 from h_adminsim.utils.common_utils import (
+    iso_to_date,
     run_with_retry,
     init_result_dict,
     describe_unavailable,
@@ -40,6 +41,9 @@ class OutpatientFollowUpScheduling(OutpatientTask):
                  admin_staff_mas: "HospitalMAS",
                  schedule_cancellation_prob: float = 0.05,
                  request_early_schedule_prob: float = 0.1,
+                 noshow_prob: float = 0.0,
+                 noshow_rebook_prob: float = 0.5,
+                 noshow_max_per_patient: int = 1,
                  preference_rejection_prob: float = 0.3,
                  preference_rejection_prob_decay: float = 0.5,
                  fhir_integration: bool = False,
@@ -57,6 +61,11 @@ class OutpatientFollowUpScheduling(OutpatientTask):
             admin_staff_mas (HospitalMAS): The staff MAS (must have a ``follow_up_visit_scheduling`` agent).
             schedule_cancellation_prob (float, optional): Per-patient probability of a test cancellation event. Defaults to 0.05.
             request_early_schedule_prob (float, optional): Per-patient probability of a rescheduling request. Defaults to 0.1.
+            noshow_prob (float, optional): Probability that a patient misses a whole follow-up booking, drawn when the
+                                           clock reaches its first appointment. Defaults to 0.0.
+            noshow_rebook_prob (float, optional): Probability that a patient who missed a follow-up booking calls to
+                                                  rebook; one who does not leaves the rest of it unused. Defaults to 0.5.
+            noshow_max_per_patient (int, optional): Follow-up bookings a patient may miss. Defaults to 1.
             preference_rejection_prob (float, optional): Initial probability the patient rejects a proposal. Defaults to 0.3.
             preference_rejection_prob_decay (float, optional): Factor applied to that probability after each rejection. Defaults to 0.5.
             fhir_integration (bool, optional): Whether to sync with a FHIR server. Defaults to False.
@@ -85,6 +94,7 @@ class OutpatientFollowUpScheduling(OutpatientTask):
         # Scheduling parameters
         self.schedule_cancellation_prob = schedule_cancellation_prob
         self.request_early_schedule_prob = request_early_schedule_prob
+        self.noshow = self.noshow_config(noshow_prob, noshow_rebook_prob, noshow_max_per_patient)
         self.preference_rejection_prob = preference_rejection_prob
         self.preference_rejection_prob_decay = preference_rejection_prob_decay
 
@@ -105,6 +115,7 @@ class OutpatientFollowUpScheduling(OutpatientTask):
         self.schedule_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('opfu_schedule_patient_system.txt'))
         self.cancel_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('opfu_cancel_patient_system.txt'))
         self.reschedule_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('opfu_reschedule_patient_system.txt'))
+        self.noshow_rebook_patient_system_prompt_path = str(resources.files("h_adminsim.assets.prompts").joinpath('opfu_noshow_rebook_patient_system.txt'))
         self.patient_reasoning_kwargs = {'reasoning_effort': 'low'} if 'gpt-5' in self.patient_model.lower() else {}
         self.staff_reasoning_kwargs = {'reasoning_effort': 'low'} if 'gpt-5' in self.admin_staff_mas.get_agent(self.name).model.lower() else {}
 
@@ -380,7 +391,142 @@ class OutpatientFollowUpScheduling(OutpatientTask):
             return doctor_information, test_information, result_dict
 
         return doctor_information, test_information, None
-    
+
+
+    def noshow_rebooking_request(self,
+                                 idx: int,
+                                 data_pair: tuple[dict, dict],
+                                 agent_test_data: dict,
+                                 doctor_information: dict,
+                                 test_information: dict,
+                                 environment: "HospitalEnvironment",
+                                 verbose: bool = False) -> dict:
+        """
+        Simulate the call of a patient who missed their follow-up booking (all of it: they did not come to its first
+        appointment) and wants the tests booked again. The appointments still ahead are freed first; the staff then
+        books every prescribed test and the consultation anew as for a regular follow-up, policies and negotiation
+        included, under the preference the missed booking met and the patient's unavailable dates still to come.
+
+        Args:
+            idx (int): Index of the no-show booking in `patient_schedules`.
+            data_pair (tuple[dict, dict]): The patient's ground truth and patient data.
+            agent_test_data (dict): Test data of one hospital; its ``doctor`` / ``test`` schedules are updated in place.
+            doctor_information (dict): Doctor information to book in.
+            test_information (dict): Test device information to book in.
+            environment (HospitalEnvironment): Hospital environment.
+            verbose (bool, optional): Whether logging the each result or not. Defaults to False.
+
+        Returns:
+            dict: Result columns of the rebooking dialogue; its ``gt`` carries the first missed appointment under
+                  ``rebook``, and a new booking records it under ``rebook_of``.
+        """
+        gt, test_data = data_pair
+        missed = environment.patient_schedules[idx]
+        fv_idx, fv_patient_info = self._get_first_visit_patient_information(gt, environment)
+        assert fv_patient_info is not None, \
+            colorstr("red", f"First-visit entry for {gt['patient']} not found in patient_schedules")
+        code_to_test_name = {test['code']: test['name'] for _, tests in test_information.items() for test in tests}
+        results = init_result_dict()
+        self.reset_token_data()
+
+        # The first missed appointment, and the patient's unavailable dates still to come
+        items = [t for t in missed.get('test') or [] if t.get('schedule')] + ([missed] if missed.get('schedule') else [])
+        first = min(items, key=lambda item: (item['date'], item['schedule'][0]))
+        rebook = {
+            'attending_physician': missed['attending_physician'],
+            'date': first['date'],
+            'schedule': first['schedule'],
+            'no_show_at': missed['no_show']['detected_at'],
+        }
+        unavailable = missed['unavailable']
+        if unavailable:
+            today = iso_to_date(environment.current_time)
+            unavailable = {**unavailable, 'day': [d for d in unavailable.get('day') or [] if d >= today]}
+
+        gt_data = [{
+            'index': fv_idx,
+            'patient_fv': fv_patient_info,
+            'department': fv_patient_info['department'],
+            'attending_physician': fv_patient_info['attending_physician'],
+            'test': gt['required_tests'],
+            'preference': missed['preference'],
+            'urgency': test_data['constraint']['symptom'].get('urgency'),
+            'occupation': gt['occupation'],
+            'distance': gt['distance'],
+            'unavailable': unavailable,
+            'rebook': rebook,
+        }]
+        staff_known_data = {
+            'patient_fv': None,
+            'department': None,
+            'attending_physician': None,
+            'test': None,
+            'patient_intention': None,
+        }
+        sim_environment = self._init_simulation(
+            system_prompt_path=self.noshow_rebook_patient_system_prompt_path,
+            environment=environment,
+            additional_patient_conditions={
+                'doctor': gt_data[0]['attending_physician'],
+                'tests': [f"{i+1}. {code_to_test_name[test['code']]}" for i, test in enumerate(gt_data[0]['test'])],
+                'preference': missed['preference'],
+                'preference_desc': OPFU_PREFERENCE_PHRASE_PATIENT[missed['preference']],
+                'name': gt['patient'],
+                'gender': gt['gender'],
+                'birth_date': gt['birthDate'],
+                'telecom': gt['telecom'][0]['value'],
+                'personal_id': gt['identifier'][0]['value'],
+                'address': gt['address'][0]['text'],
+                'occupation': gt['occupation'],
+                'distance': gt['distance'],
+                'unavailable': describe_unavailable(unavailable),
+            },
+        )
+
+        # The call tells the hospital the patient will not come: free what is still ahead of the missed booking
+        doctor_information = sim_environment.rules.release_missed_schedule(doctor_information, test_information, missed)
+
+        doctor_information, test_information, result_dict, token_usage = run_with_retry(
+            sim_environment.test_scheduling_simulate,
+            gt_data=gt_data,
+            staff_known_data=staff_known_data,
+            doctor_information=doctor_information,
+            test_device_information=test_information,
+            verbose=verbose,
+            patient_kwargs=self.patient_reasoning_kwargs,
+            staff_kwargs=self.staff_reasoning_kwargs,
+            max_retries=self.max_retries,
+        )
+        self.save_token_data(
+            token_usage['patient_token'],
+            token_usage['admin_staff_token'],
+        )
+
+        prediction, status, status_code = \
+            result_dict['pred'][0], result_dict['status'][0], result_dict['status_code'][0]
+        if status:
+            prediction['rebook_of'] = rebook
+        log(f'{colorstr("[NO-SHOW REBOOK]")}: {missed["patient"]} -> {status_code}')
+        if verbose:
+            log(f'Pred  : {prediction}')
+            log(f'Status: {status_code}')
+            log(f'Final Status: {status_code}\n\n\n')
+
+        self._book_schedule(
+            status=status,
+            prediction=prediction,
+            doctor_information=doctor_information,
+            test_information=test_information,
+            environment=environment
+        )
+        agent_test_data['doctor'] = doctor_information
+        agent_test_data['test'] = test_information
+
+        for key in result_dict.keys():
+            results[key] += result_dict[key]
+        results['token'].append(self.token_stats)
+        return results
+
 
     def automatic_waiting_list_update(self,
                                       sim_environment: OPFUSchedulingSimulation,
@@ -530,10 +676,12 @@ class OutpatientFollowUpScheduling(OutpatientTask):
                  agent_results: dict, 
                  environment: "HospitalEnvironment", 
                  verbose: bool = False,
+                 noshow_idx: Optional[int] = None,
                  **kwargs) -> dict:
         """
-        Simulate one follow-up scheduling dialogue (plus random cancellation / rescheduling events) and collect results.
-        The patient must already have a completed first visit in the environment.
+        Simulate one follow-up scheduling dialogue (plus random cancellation / rescheduling events) and collect results,
+        or, with `noshow_idx`, the patient's call to rebook a follow-up booking they missed. The patient must already
+        have a completed first visit in the environment.
 
         Args:
             data_pair (tuple[dict, dict]): A pair of ground truth and patient data for agent simulation.
@@ -542,6 +690,8 @@ class OutpatientFollowUpScheduling(OutpatientTask):
             agent_results (dict): Results so far (unused here).
             environment (HospitalEnvironment): Hospital environment instance to manage patient schedules.
             verbose (bool, optional): Whether logging the each result or not. Defaults to False.
+            noshow_idx (Optional[int], optional): Index of the patient's no-show booking in `patient_schedules`; the
+                                                  call then simulates only the rebooking (no other events). Defaults to None.
             **kwargs (Any): Unused.
 
         Returns:
@@ -557,6 +707,10 @@ class OutpatientFollowUpScheduling(OutpatientTask):
         self._load_patient_records(agent_test_data)
         doctor_information = environment.get_general_doctor_info_from_fhir() if self.fhir_integration else agent_test_data.get('doctor')
         test_information = environment.get_general_test_info_from_fhir() if self.fhir_integration else agent_test_data.get('test')
+        if noshow_idx is not None:
+            return self.noshow_rebooking_request(
+                noshow_idx, data_pair, agent_test_data, doctor_information, test_information, environment, verbose
+            )
         gt_idx, fv_patient_info = self._get_first_visit_patient_information(gt, environment)
         code_to_test_name = {test['code']: test['name'] for _, tests in test_information.items() for test in tests}
         results = init_result_dict()

@@ -37,6 +37,9 @@ schedule_task:
     opfv_noshow_prob: 0.02
     opfv_noshow_rebook_prob: 0.5
     opfv_noshow_max_per_patient: 1
+    opfu_noshow_prob: 0.01
+    opfu_noshow_rebook_prob: 0.5
+    opfu_noshow_max_per_patient: 1
 ```
 > * `seed`: Random seed used for reproducibility.
 > * `supervisor_model`: LLM model used for the supervisor agent (intake task only).
@@ -55,6 +58,9 @@ schedule_task:
 > * `schedule_task`.`opfv_noshow_prob`: Probability that a patient misses a first visit, drawn when the simulation clock reaches the appointment (the booking becomes `no_show`; its slot stays used).
 > * `schedule_task`.`opfv_noshow_rebook_prob`: Probability that a patient who missed a first visit calls to book a new one. The call is simulated as a scheduling dialogue right away, under the preference the missed booking met; the patient's follow-up waits for the new visit, and is dropped if the patient never rebooks.
 > * `schedule_task`.`opfv_noshow_max_per_patient`: First visits one patient may miss.
+> * `schedule_task`.`opfu_noshow_prob`: Probability that a patient misses a whole follow-up booking, drawn when the clock reaches its first appointment (a patient who comes to the first appointment comes to the rest). Every appointment of the booking becomes `no_show`.
+> * `schedule_task`.`opfu_noshow_rebook_prob`: Probability that a patient who missed a follow-up booking calls to book the tests again. The call frees the booking's appointments still ahead (marked `cancelled`) and is simulated as a regular follow-up scheduling dialogue, policies and negotiation included, under the preference the missed booking met. A patient who never calls leaves the whole booking held, so its slots go unused.
+> * `schedule_task`.`opfu_noshow_max_per_patient`: Follow-up bookings one patient may miss.
 
 
 &nbsp;

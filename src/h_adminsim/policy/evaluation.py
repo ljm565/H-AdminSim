@@ -41,7 +41,7 @@ class RunData:
         result_file: The run's ``*_result.json``.
         metadata: The run's ``_metadata`` (operating window, ``policies``, ``metrics``, ``evaluations``).
         records: Every follow-up result record in order, ``{'gt', 'pred', 'status', 'status_code'}``: the bookings and
-            the cancellation / rescheduling events, successful or not.
+            the cancellation / rescheduling / no-show rebooking events, successful or not.
         patients: ``{patient name: patient record}`` of the follow-up patients, the records policies see as
             `ctx.patient` (e.g. ``birthDate``, ``distance``, ``urgency``); a booking's record is
             ``run.patients.get(booking['patient'])``. Empty when the run's agent data is not found.
@@ -63,7 +63,9 @@ class RunData:
         Each follow-up patient's booking, one per patient in booking order: the latest successful one, so a booking
         the simulation moved earlier on its own (automatic rescheduling) is the moved one, with the
         ``negotiation_metrics`` of the patient's original booking (the decision made when booking). A patient who
-        cancelled keeps the booking with ``status`` ``'cancelled'``.
+        cancelled keeps the booking with ``status`` ``'cancelled'``. A patient who missed a booking (``status``
+        ``'no_show'``: they did not come to its first appointment) and rebooked has the new booking, with its own
+        ``negotiation_metrics`` and ``rebook_of``; one who never rebooked keeps the missed booking.
 
         Each booking carries ``patient``, ``urgency``, ``preference``, ``test`` (booked slots with ``date``,
         ``schedule`` ``[start_hour, end_hour]`` and ``result_ready_at``), ``negotiation_metrics``, ``restrictions``

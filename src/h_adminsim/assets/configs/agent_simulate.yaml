@@ -28,6 +28,9 @@ schedule_task:
     opfv_noshow_max_per_patient: 1          # First visits a patient may miss
     opfu_schedule_cancellation_prob: 0.05   # Follow-up-visit scheduling cancellation prob.
     opfu_request_early_schedule_prob: 0.075  # Follow-up-visit scheduling rescheduling prob.
+    opfu_noshow_prob: 0.01                  # Follow-up no-show prob. (the whole booking), drawn when the clock reaches its first appointment
+    opfu_noshow_rebook_prob: 0.5            # Prob. that a patient who missed a follow-up booking calls to rebook
+    opfu_noshow_max_per_patient: 1          # Follow-up bookings a patient may miss
     policy_config:                          # Follow-up scheduling policy files, in priority order (`builtin:<name>` = a config shipped with h_adminsim, or a file path); omit -> staff never negotiates, nothing restricted
         - builtin:tau
         - builtin:capacity_protection

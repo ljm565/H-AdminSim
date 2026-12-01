@@ -13,7 +13,30 @@ class OutpatientTask:
         """
         self.reset_token_data()
 
-    
+
+    @staticmethod
+    def noshow_config(prob: float, rebook_prob: float, max_per_patient: int) -> dict:
+        """
+        A visit type's no-show model, as the environment reads it.
+
+        Args:
+            prob (float): Probability that a patient misses a booking, drawn when the clock reaches its first appointment.
+            rebook_prob (float): Probability that a patient who missed a booking calls to rebook.
+            max_per_patient (int): Bookings of this visit type a patient may miss.
+
+        Returns:
+            dict: ``{'prob', 'rebook_prob', 'max_per_patient'}``.
+
+        Raises:
+            ValueError: If a probability is outside [0, 1] or `max_per_patient` is below 1.
+        """
+        if not (0 <= prob <= 1 and 0 <= rebook_prob <= 1):
+            raise ValueError(f'No-show probabilities must be in [0, 1], got prob={prob}, rebook_prob={rebook_prob}.')
+        if max_per_patient < 1:
+            raise ValueError(f'The no-show limit per patient must be at least 1, got {max_per_patient}.')
+        return {'prob': prob, 'rebook_prob': rebook_prob, 'max_per_patient': max_per_patient}
+
+
     def reset_token_data(self) -> None:
         """
         Reset the token usage statistics of the patient, staff and supervisor agents.
