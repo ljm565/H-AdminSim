@@ -634,7 +634,7 @@ class Simulator:
                         if 'follow_up_visit_scheduling' in self.task:
                             task_queue.append(self.task['follow_up_visit_scheduling'])
 
-                    simulated = False
+                    simulated, ran = False, set()
                     for task in task_queue:
                         if task.name in done_patients and gt['patient'] in done_patients[task.name]:
                             continue
@@ -644,9 +644,12 @@ class Simulator:
                             if not Simulator._seed_virtual_first_visit(gt, agent_simulation_data, environment):
                                 continue
 
-                        # Simulation results
-                        result = task((gt, test_data), agent_simulation_data, agent_results, environment, verbose)
+                        # Simulation results (scheduling carries on the intake's conversation only when the intake ran
+                        # here, not before a resume)
+                        handover = {'intake_executed': 'first_visit_intake' in ran} if task.name == 'first_visit_scheduling' else {}
+                        result = task((gt, test_data), agent_simulation_data, agent_results, environment, verbose, **handover)
                         simulated = True
+                        ran.add(task.name)
 
                         # Append a single result
                         agent_results.setdefault(task.name, init_result_dict())

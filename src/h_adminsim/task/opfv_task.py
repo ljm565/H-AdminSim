@@ -18,6 +18,7 @@ from h_adminsim.registry.errors import STATUS_CODES, AgentSelectionError
 from h_adminsim.registry.variables import SCHEDULE_STATUS, DEPARTMENT_NORMALIZATION
 from h_adminsim.utils import colorstr, log
 from h_adminsim.utils.common_utils import (
+    intake_status,
     run_with_retry,
     hour_to_hhmmss,
     init_result_dict,
@@ -452,44 +453,42 @@ class OutpatientFirstScheduling(OutpatientTask):
 
     def _get_intake_information(self, gt: dict, agent_results: dict, doctor_information: dict) -> tuple[dict, str, bool]:
         """
-        Extracts the patient name and predicted department from agent results.
-        If predictions are not available, falls back to using ground truth labels.
+        The patient's information and department for scheduling: from the patient's intake result, or from the ground
+        truth when no intake ran for the patient.
 
         Args:
             gt (dict): Ground truth data of a patient.
-            agent_results (dict): A dictionary that may contain predicted department results under the key 'department'.
-            doctor_information (dict): Dictionary of doctor data including their existing schedules.
-                                       Each key is a doctor's name, and each value includes a 'schedule' field.
+            agent_results (dict): Results so far (the intake results under 'first_visit_intake', if any).
+            doctor_information (dict): Doctor data; each value includes a 'department'.
 
         Returns:
-            tuple[dict, str, bool]: Patient information, determined department, either predicted or ground truth and its sanity status.
+            tuple[dict, str, bool]: Patient information, department, and whether scheduling can use them (False when
+                                    the patient's intake failed).
         """
-        # Prediction results are existing case
-        try:
-            for i, intake_gt in enumerate(agent_results['first_visit_intake']['gt']):
-                if gt['patient'] == intake_gt['patient']['name']:
-                    break
-
-            patient_info = agent_results['first_visit_intake']['pred'][i]['patient']
-            department = agent_results['first_visit_intake']['pred'][i]['department'][0]
-            sanity = all(agent_results['first_visit_intake']['status'][i].values())
-
-            assert gt['patient'] == agent_results['first_visit_intake']['gt'][i]['patient']['name']
-        
-        # Loading from the ground truth
-        except:
+        intake = agent_results.get('first_visit_intake') or {}
+        rows = [i for i, row in enumerate(intake.get('gt') or []) if row['patient']['name'] == gt['patient']]
+        if rows:
+            i = rows[-1]
+            pred = intake['pred'][i]
+            if isinstance(pred, dict):
+                return pred['patient'], pred['department'][0], all(intake_status(intake['status'][i]).values())
+            # The intake ended without a prediction (e.g. a misrouted turn), as a failed intake does
+            log('The intake failed for this patient; its scheduling is recorded as a preceding-task failure.', 'warning')
+            sanity = False
+        else:
             log('The predicted information mismatched. The ground truth value will be used.', 'warning')
-            patient_info = {
-                'name': gt['patient'],
-                'gender': gt['gender'],
-                'phone_number': gt['telecom'][0]['value'],
-                'personal_id': gt['identifier'][0]['value'],
-                'address': gt['address'][0]['text'],
-            }
-            department = doctor_information[gt['attending_physician']]['department']
-            assert department in gt['department']
             sanity = True
 
+        # Loading from the ground truth
+        patient_info = {
+            'name': gt['patient'],
+            'gender': gt['gender'],
+            'phone_number': gt['telecom'][0]['value'],
+            'personal_id': gt['identifier'][0]['value'],
+            'address': gt['address'][0]['text'],
+        }
+        department = doctor_information[gt['attending_physician']]['department']
+        assert department in gt['department']
         return patient_info, department, sanity
     
 
@@ -744,6 +743,7 @@ class OutpatientFirstScheduling(OutpatientTask):
                  agent_results: dict, 
                  environment: "HospitalEnvironment", 
                  verbose: bool = False,
+                 intake_executed: Optional[bool] = None,
                  **kwargs) -> dict:
         """
         Simulate one first-visit scheduling dialogue (plus random cancellation / rescheduling events) and collect results.
@@ -755,6 +755,10 @@ class OutpatientFirstScheduling(OutpatientTask):
             agent_results (dict): Results so far; the intake predictions, if any, give the patient's department.
             environment (HospitalEnvironment): Hospital environment instance to manage patient schedules.
             verbose (bool, optional): Whether logging the each result or not. Defaults to False.
+            intake_executed (Optional[bool], optional): Whether the patient's intake ran just before in this process, so
+                                                        its staff conversation carries over (False for an intake done
+                                                        before a resume: scheduling starts afresh from its result);
+                                                        None when there are intake results at all. Defaults to None.
             **kwargs (Any): Unused.
 
         Returns:
@@ -769,7 +773,8 @@ class OutpatientFirstScheduling(OutpatientTask):
         self.sanity_checker = SanityChecker(self._START_HOUR, self._END_HOUR, self._TIME_UNIT)
         doctor_information = environment.get_general_doctor_info_from_fhir() if self.fhir_integration else agent_test_data.get('doctor')
         patient_info, department, sanity = self._get_intake_information(gt, agent_results, doctor_information)
-        intake_executed = 'first_visit_intake' in agent_results   # end-to-end if intake ran for this patient
+        if intake_executed is None:
+            intake_executed = 'first_visit_intake' in agent_results
         results = init_result_dict()
         self.reset_token_data()
 
