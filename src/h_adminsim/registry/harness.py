@@ -51,7 +51,7 @@ HARNESS_CODE_FORBIDDEN_ATTRS = (
 # review samples per (preference, urgency, gain kind), most review samples, time budget for building them, how far
 # ahead the first open date lies in the shifted restrict snapshot, and the search cap of each sample schedule
 HARNESS_SAMPLES_FILE = 'samples.json'
-HARNESS_SAMPLES_VERSION = 2    # bump when the way samples are built changes, so caches are rebuilt
+HARNESS_SAMPLES_VERSION = 3    # bump when the way samples are built changes, so caches are rebuilt
 HARNESS_SAMPLE_REVIEW_PER_KIND = 1
 HARNESS_SAMPLE_REVIEW_MAX = 24
 HARNESS_SAMPLE_TIME_BUDGET_S = 60.0
@@ -59,10 +59,10 @@ HARNESS_SAMPLE_SHIFT_LEAD_HOURS = 6.0
 HARNESS_SAMPLE_SCHEDULE_BUDGET_S = 2.0    # search cap per schedule (stay_min can blow up)
 HARNESS_SAMPLE_BUSY_LOADS = (0.5, 0.75, 0.9, 1.0)    # booked share of capacity per date in the busy snapshot
 # First-visit smoke-test inputs (`first_visit_review` contexts at the simulation start): cache file, samples per
-# (preference, urgency, advance kind), most samples, and the bounds (days) of the advance kinds: the earliest
-# appointment is the proposal itself, or less than the first bound earlier, less than the second, or more
+# (preference, advance kind), most samples, and the bounds (days) of the advance kinds: the earliest appointment is
+# the proposal itself, or less than the first bound earlier, less than the second, or more
 HARNESS_FIRST_VISIT_SAMPLES_FILE = 'first_visit_samples.json'
-HARNESS_SAMPLE_FIRST_VISIT_PER_KIND = 1
+HARNESS_SAMPLE_FIRST_VISIT_PER_KIND = 2
 HARNESS_SAMPLE_FIRST_VISIT_MAX = 24
 HARNESS_SAMPLE_ADVANCE_BOUNDS = (1.0, 7.0)
 

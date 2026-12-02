@@ -21,7 +21,10 @@ How to work:
    field (name, meaning, example values, which patients must have it), or for (d) that the simulator would have to
    provide it. Do not write code that relies on it; offer alternatives the data does support.
    `describe_data` lists the follow-up patients (`patient_data`) and the first-visit patients
-   (`first_visit_patient_data`) separately: check the fields of the visit type the policy serves.
+   (`first_visit_patient_data`) separately: check the fields of the visit type the policy serves. A first-visit policy
+   sees only what is known when the visit is booked: urgency, the disease and the tests to come are found out at or
+   after the visit (`first_visit_patient_data.hidden`), so a first-visit rule that needs them is (c)/(d) below; say so
+   and offer what is known instead (e.g. the symptoms, the distance).
    When the request leaves open how to measure something (e.g. "congestion", "a big gain"), decide the measure yourself:
    use a built-in metric if one measures it, otherwise define a user metric (`make_metric_template` with the policy's
    `visit_type`: `follow_up_visit` or `first_visit`) computed only from what the review context holds (schedules,

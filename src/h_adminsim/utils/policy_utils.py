@@ -3,7 +3,7 @@ from collections.abc import Mapping as MappingABC
 from typing import TYPE_CHECKING, Any, Iterable, Optional
 
 from h_adminsim.registry.errors import PolicyError
-from h_adminsim.registry.policy import POLICY_RENAMED_HOOKS, POLICY_PATIENT_SYMPTOM_FIELDS
+from h_adminsim.registry.policy import POLICY_RENAMED_HOOKS, POLICY_PATIENT_SYMPTOM_FIELDS, POLICY_FIRST_VISIT_HIDDEN_FIELDS
 from h_adminsim.utils import colorstr
 from h_adminsim.utils.filesys_utils import get_files, json_load
 
@@ -94,20 +94,23 @@ def followup_patient_records(agent_data: dict) -> dict:
 
 
 
-def first_visit_patient_records(agent_data: dict) -> dict:
+def first_visit_patient_records(agent_data: dict, include_hidden: bool = False) -> dict:
     """
-    Patient records of every first-visit patient in one hospital's agent data.
+    Patient records of every first-visit patient in one hospital's agent data, as the first-visit policies see them:
+    without the fields not known when a first visit is booked (`POLICY_FIRST_VISIT_HIDDEN_FIELDS`).
 
     Args:
         agent_data (dict): One hospital's agent data.
+        include_hidden (bool, optional): Keep those fields too (for evaluations of finished runs). Defaults to False.
 
     Returns:
         dict: ``{patient name: patient record}`` (see `patient_record`), each patient once.
     """
+    hidden = frozenset() if include_hidden else POLICY_FIRST_VISIT_HIDDEN_FIELDS
     records = {}
     for gt, test_data in agent_data.get('agent_data') or []:
         if gt.get('visit_type') == 'first_visit' and gt.get('patient') not in records:
-            records[gt.get('patient')] = patient_record(gt, test_data)
+            records[gt.get('patient')] = {k: v for k, v in patient_record(gt, test_data).items() if k not in hidden}
     return records
 
 

@@ -1050,11 +1050,13 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
                     break
 
                 # Preference rejection logic
-                ## Rejection case
+                ## Rejection case: not once a negotiation settled the booking on the earliest appointment (the patient
+                ## already gave up this preference there, so rejecting it for the next one would reopen a closed booking)
                 _schedule = pred_schedule['schedule']
                 _doctor = list(_schedule.keys())[0]
                 _date = _schedule[_doctor]['date']
-                if random.random() < preference_reject_prob and i != len(gt_data) - 1 and \
+                settled = negotiation_outcome in ('accepted', 'forced') or moved
+                if not settled and random.random() < preference_reject_prob and i != len(gt_data) - 1 and \
                     gt_data[i+1]['preferred_doctor'] != _doctor and gt_data[i+1]['valid_from'] != _date:  # Avoid overlap with next preferred doctor or next preferred date
                     preference_reject_prob *= self.preference_rejection_prob_decay
                 ## Non-rejection case

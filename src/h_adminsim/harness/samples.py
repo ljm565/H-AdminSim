@@ -319,14 +319,14 @@ def build_first_visit_contexts(agent_data_path: str,
     First-visit smoke-test inputs built from agent data with the simulator's scheduling rule and metrics (no LLM): one
     `first_visit_review` context per sampled (patient, preference), for the patients asking for a doctor or a date.
 
-    Contexts are spread over (preference, urgency, advance kind) as in `build_sample_contexts`: patients are taken in
-    a seeded random order, one (preference, urgency) group at a time in turn, and kept while their advance kind
-    (`_advance_kind`) has fewer than `per_kind` samples. It stops at `max_samples`, when every group is filled or
-    exhausted, or at the time budget.
+    Contexts are spread over (preference, advance kind) as in `build_sample_contexts` (urgency is not known when a
+    first visit is booked): patients are taken in a seeded random order, one preference at a time in turn, and kept
+    while their advance kind (`_advance_kind`) has fewer than `per_kind` samples. It stops at `max_samples`, when
+    every group is filled or exhausted, or at the time budget.
 
     Args:
         agent_data_path (str): An agent data JSON file, or a directory of them.
-        per_kind (int, optional): Samples per (preference, urgency, advance kind). Defaults to
+        per_kind (int, optional): Samples per (preference, advance kind). Defaults to
                                   `HARNESS_SAMPLE_FIRST_VISIT_PER_KIND`.
         max_samples (int, optional): Most samples. Defaults to `HARNESS_SAMPLE_FIRST_VISIT_MAX`.
         time_budget_s (float, optional): Wall-clock budget. Defaults to `HARNESS_SAMPLE_TIME_BUDGET_S`.
@@ -350,7 +350,7 @@ def build_first_visit_contexts(agent_data_path: str,
             preferences = gt.get('preference') or []
             for preference in dict.fromkeys(preferences if isinstance(preferences, list) else [preferences]):
                 if preference in OPFVSchedulingSimulation.REVIEWED_PREFERENCES:
-                    groups.setdefault((preference, record.get('urgency')), []).append((hospital, gt, preference, record))
+                    groups.setdefault((preference,), []).append((hospital, gt, preference, record))
     for members in groups.values():
         rng.shuffle(members)
 

@@ -41,22 +41,25 @@ _NONDETERMINISTIC_MODULES = ('random', 'secrets', 'uuid')
 
 
 
-def load_patient_records(agent_data_path: str, visit_type: str = 'follow_up_visit') -> list[dict]:
+def load_patient_records(agent_data_path: str, visit_type: str = 'follow_up_visit', include_hidden: bool = False) -> list[dict]:
     """
     Patient records (as `ctx.patient` holds them) of every patient of one visit type in the agent data.
 
     Args:
         agent_data_path (str): An agent data JSON file, or a directory of them.
         visit_type (str, optional): ``'follow_up_visit'`` or ``'first_visit'``. Defaults to 'follow_up_visit'.
+        include_hidden (bool, optional): For first visits, keep the fields hidden from the first-visit policies
+                                         (`POLICY_FIRST_VISIT_HIDDEN_FIELDS`), as evaluations see them. Defaults to False.
 
     Returns:
         list[dict]: The records, one per patient.
     """
     files = [agent_data_path] if agent_data_path.endswith('.json') else get_files(agent_data_path, ext='json')
-    of_visit = first_visit_patient_records if visit_type == 'first_visit' else followup_patient_records
     records = {}
     for path in files:
-        records.update(of_visit(json_load(path)))
+        data = json_load(path)
+        records.update(first_visit_patient_records(data, include_hidden) if visit_type == 'first_visit'
+                       else followup_patient_records(data))
     return list(records.values())
 
 
@@ -921,7 +924,8 @@ def _smoke_with_data(stack: PolicyStack, report: Report, agent_data_path: str, s
     if stack.evaluations:
         window = _operating_window(agent_data_path)
         capacity = capacity_table(_first_hospital(agent_data_path), window['start_hour'], window['end_hour']) if records else {}
-        run = _sample_run(stack, review_ctxs, restrict_ctxs, records, window, capacity, first_visit_ctxs, first_visit_records)
+        looked_back = load_patient_records(agent_data_path, 'first_visit', include_hidden=True) if first_visit_records else []
+        run = _sample_run(stack, review_ctxs, restrict_ctxs, records, window, capacity, first_visit_ctxs, looked_back)
         _smoke_evaluations(stack, report, run)
 
 

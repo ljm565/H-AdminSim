@@ -18,6 +18,7 @@ from h_adminsim.registry.policy import (
     POLICY_RESERVED_RECORD_KEYS,
     POLICY_FIRST_VISIT_OBJECTIVES,
     POLICY_FIRST_VISIT_METRIC_IDS,
+    POLICY_FIRST_VISIT_HIDDEN_FIELDS,
     POLICY_REQUIRES_METRIC_PREFIX,
     POLICY_REQUIRES_PATIENT_PREFIX,
 )
@@ -429,11 +430,19 @@ class PolicyStack:
         available = set(available)
         missing = {f: ids for f, ids in self.patient_fields(visit_type).items() if f not in available}
         if missing:
-            lines = '\n'.join(f"  - `patient.{f}` (required by {', '.join(f'`{i}`' for i in ids)})" for f, ids in sorted(missing.items()))
+            hidden = POLICY_FIRST_VISIT_HIDDEN_FIELDS if visit_type == 'first_visit' else frozenset()
+            lines = '\n'.join(f"  - `patient.{f}` (required by {', '.join(f'`{i}`' for i in ids)})"
+                              + (" - not known when a first visit is booked" if f in hidden else '')
+                              for f, ids in sorted(missing.items()))
+            advice = []
+            if set(missing) & hidden:
+                advice.append(f"First-visit policies cannot read what is found out only at or after the visit "
+                              f"({sorted(hidden)}); drop those fields from `requires`.")
+            if set(missing) - hidden:
+                advice.append("Add the other field(s) to the agent data (or regenerate it) before using these policies.")
             raise PolicyRequirementError(colorstr("red",
                 f"{where} does not provide the {visit_type.replace('_', '-')} patient information the policies require:\n{lines}\n"
-                f"Add the field(s) to the agent data (or regenerate it) before using these policies. "
-                f"Available patient fields: {sorted(available)}."))
+                f"{' '.join(advice)} Available patient fields: {sorted(available)}."))
 
 
     def describe_metrics(self) -> list:

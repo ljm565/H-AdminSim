@@ -57,6 +57,11 @@ POLICY_BUILTIN_METRIC_IDS = frozenset({'gpc', 'tcl', 'G', 'R', 'U', 'U_pref', 'U
 # Fields of a patient's test_data `constraint.symptom` exposed on `ctx.patient` (agent-data key -> patient field)
 POLICY_PATIENT_SYMPTOM_FIELDS = {'urgency': 'urgency', 'disease': 'disease', 'symptom': 'symptoms'}
 
+# Patient fields not known when a first visit is booked (found out at or after the visit): hidden from the first-visit
+# policies and metrics (`ctx.patient`); evaluations, which look back at a finished run, still read them
+# (`RunData.first_visit_patients`)
+POLICY_FIRST_VISIT_HIDDEN_FIELDS = frozenset({'urgency', 'disease', 'required_tests'})
+
 # Values a user-defined metric may produce (stored in the booking's `negotiation_metrics` record and the result JSON)
 POLICY_METRIC_VALUE_TYPES = (bool, int, float, str, type(None))
 

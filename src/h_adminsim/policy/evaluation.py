@@ -104,9 +104,10 @@ class RunData:
             ``(fixed_h + its booked follow-up hours) / work_h``. Empty when the run's agent data is not found.
         first_visit_records: Every first-visit scheduling result record in order, as ``records`` (the bookings and the
             cancellation / rescheduling / no-show rebooking events).
-        first_visit_patients: ``{patient name: patient record}`` of the first-visit patients, as the
-            `first_visit_review` policies see them (e.g. ``birthDate``, ``distance``, ``occupation``, ``urgency``).
-            Empty when the run's agent data is not found.
+        first_visit_patients: ``{patient name: patient record}`` of the first-visit patients (e.g. ``birthDate``,
+            ``distance``, ``occupation``), with the fields the first-visit policies could not see when booking
+            (`POLICY_FIRST_VISIT_HIDDEN_FIELDS`: ``urgency``, ``disease``, ``required_tests``), so an evaluation can
+            look back with them. Empty when the run's agent data is not found.
     """
     path: str
     result_file: str
@@ -232,7 +233,7 @@ class RunData:
             for source in sources:
                 data = json_load(source)
                 patients.update(followup_patient_records(data))
-                first_visit_patients.update(first_visit_patient_records(data))
+                first_visit_patients.update(first_visit_patient_records(data, include_hidden=True))
                 if len(sources) == 1 or os.path.basename(source).split('_agent')[0] == hospital:
                     capacity = capacity_table(data, metadata.get('start_hour'), metadata.get('end_hour'))
         return cls(path=path, result_file=files[0], metadata=metadata, records=records, patients=patients,

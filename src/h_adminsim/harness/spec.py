@@ -20,6 +20,7 @@ from h_adminsim.registry.policy import (
     POLICY_SUPPORTED_OBJECTIVES,
     POLICY_FIRST_VISIT_OBJECTIVES,
     POLICY_FIRST_VISIT_METRIC_IDS,
+    POLICY_FIRST_VISIT_HIDDEN_FIELDS,
     POLICY_RESERVED_RECORD_KEYS,
     POLICY_REQUIRES_PATIENT_PREFIX,
     POLICY_REQUIRES_METRIC_PREFIX,
@@ -158,6 +159,9 @@ def _rules() -> list[str]:
         "The smoke test runs each hook on samples of its visit type: follow-up samples (a patient's preferred test "
         "schedule against `throughput_max`) and first-visit samples (a patient's doctor or date proposal against the "
         "department's earliest appointment), both built from the agent data at the simulation start.",
+        f"First-visit policies and metrics see only what is known when a first visit is booked: the patient fields "
+        f"{sorted(POLICY_FIRST_VISIT_HIDDEN_FIELDS)} are found out at or after the visit and are not in their "
+        f"`ctx.patient` (requiring one fails). Evaluations of a finished run can read them in `run.first_visit_patients`.",
         "A user metric (`Metric`) serves the reviews of its `visit_type` (`'follow_up_visit'` by default, "
         "`'first_visit'` for `first_visit_review`); list it in a config of that task, with the policies reading it.",
         f"A decision's `record` keys may not reuse {sorted(POLICY_RESERVED_RECORD_KEYS)} or user metric ids.",

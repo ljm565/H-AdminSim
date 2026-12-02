@@ -3,7 +3,7 @@ from dataclasses import fields
 from collections import Counter
 from typing import Any, Optional
 
-from h_adminsim.registry.policy import POLICY_BUILTIN_METRIC_IDS, POLICY_FIRST_VISIT_METRIC_IDS
+from h_adminsim.registry.policy import POLICY_BUILTIN_METRIC_IDS, POLICY_FIRST_VISIT_METRIC_IDS, POLICY_FIRST_VISIT_HIDDEN_FIELDS
 from h_adminsim.registry.harness import HARNESS_DESCRIBE_MAX_VALUES
 from h_adminsim.policy.context import RestrictContext, ReviewContext, FirstVisitReviewContext
 from h_adminsim.harness.report import summarize_values
@@ -145,6 +145,10 @@ def describe_data(agent_data_path: str, max_values: int = HARNESS_DESCRIBE_MAX_V
     return {
         'patient_data': {'origin': origin, 'visit_type': 'follow_up_visit', **describe_patient_data(records, max_values)},
         'first_visit_patient_data': {'origin': origin, 'visit_type': 'first_visit',
+                                     'hidden': {'fields': sorted(POLICY_FIRST_VISIT_HIDDEN_FIELDS),
+                                                'note': "Not known when a first visit is booked (found out at or after "
+                                                        "the visit): first-visit policies and metrics cannot read them. "
+                                                        "Evaluations can (run.first_visit_patients)."},
                                      **describe_patient_data(first_visit_records, max_values)},
         'always_available': {
             'note': "Computed by the simulator for every patient, whatever the agent data holds.",
