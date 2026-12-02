@@ -339,7 +339,9 @@ class Evaluation:
         - a str or bool: shown as text.
     Other values (e.g. dicts nested in dicts) are shown as raw JSON, so prefer one key per measure. Keys starting with
     '_' are not results; ``'_units'`` maps result keys to their units (e.g. ``{'_units': {'wait': 'days'}}``; the unit
-    ``'share'`` marks values in [0, 1], shown as percentages).
+    ``'share'`` marks values in [0, 1], shown as percentages), and ``'_headline'`` names the one number a results
+    summary shows for the evaluation: ``{'key': <a number result>, 'label': <a few plain words>, 'better': 'higher' |
+    'lower'}``.
     """
     api_version: ClassVar[int] = 1
     name: ClassVar[str] = ''

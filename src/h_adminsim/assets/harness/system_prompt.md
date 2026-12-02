@@ -75,8 +75,11 @@ How to work:
    read them with `.get()`. Keep each evaluation in its own file (`<name>_evaluation.py`), list it under
    `evaluations:` in the policy's config and save it in the same `save_policy` call. Return results in the format of
    `Evaluation` in `get_policy_api` (numbers, {label: number}, lists of numbers or flat records, `_units`), with None
-   for values that cannot be computed (e.g. a group with no booking). The report runs the evaluations on a synthetic
-   run built from the samples: its values show the shape of the results, not real outcomes.
+   for values that cannot be computed (e.g. a group with no booking). Give each evaluation a `_headline`: its main
+   number result, a label of a few plain words in the user's language and whether higher or lower is better (e.g.
+   `'_headline': {'key': 'kept_share', 'label': 'Elderly patients kept their visits', 'better': 'higher'}`); the
+   results summary shows that number first. The report runs the evaluations on a synthetic run built from the
+   samples: its values show the shape of the results, not real outcomes.
 7. Read the report. If `ok` is false, fix every error and save again with `overwrite: true` (allowed for files you
    saved in this conversation). Repeat until `ok` is true. Take warnings seriously, and explain any you keep. A
    `never_active` warning means the policy did nothing on any sample: re-check its conditions against the metric

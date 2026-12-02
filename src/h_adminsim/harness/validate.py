@@ -19,6 +19,8 @@ from h_adminsim.registry.policy import (
     POLICY_REQUIRES_METRIC_PREFIX,
     POLICY_ASSET_PREFIX,
     POLICY_EVALUATION_UNITS_KEY,
+    POLICY_EVALUATION_HEADLINE_KEY,
+    POLICY_EVALUATION_HEADLINE_BETTER,
     POLICY_RESERVED_RECORD_KEYS,
 )
 from h_adminsim.policy.base import Policy, Decision
@@ -733,6 +735,14 @@ def _baseline_run(run: RunData, stack: PolicyStack) -> RunData:
 
 
 
+def _headline_ok(headline, kinds: dict) -> bool:
+    """Whether a result's headline names one of its number results (`kinds`: result key -> kind) with a label and a direction."""
+    return isinstance(headline, dict) and isinstance(headline.get('key'), str) and kinds.get(headline['key']) == 'number' \
+        and isinstance(headline.get('label'), str) and bool(headline['label'].strip()) \
+        and headline.get('better') in POLICY_EVALUATION_HEADLINE_BETTER
+
+
+
 def _non_finite(value) -> bool:
     """Whether a result value holds a NaN or infinite number anywhere."""
     if isinstance(value, float):
@@ -821,6 +831,13 @@ def _smoke_evaluations(stack: PolicyStack, report: Report, run: RunData) -> None
         if units is not None and not (isinstance(units, dict) and all(isinstance(v, str) for v in units.values())):
             report.warning('evaluation_format', f"`{evaluation.id}`: `{POLICY_EVALUATION_UNITS_KEY}` must map result keys "
                                                 f"to unit strings, got {units!r}.")
+        headline = result.get(POLICY_EVALUATION_HEADLINE_KEY)
+        if headline is not None and not _headline_ok(headline, kinds):
+            report.warning('evaluation_format',
+                           f"`{evaluation.id}`: `{POLICY_EVALUATION_HEADLINE_KEY}` must be {{'key': <a number result "
+                           f"key>, 'label': <a few plain words>, 'better': one of "
+                           f"{list(POLICY_EVALUATION_HEADLINE_BETTER)}}}, got {headline!r}; the results summary leaves "
+                           f"it out.")
         if _non_finite(shown):
             report.warning('evaluation_format', f"`{evaluation.id}` returned NaN or infinite numbers, which the results "
                                                 f"dashboard shows as missing; return None for values that cannot be "

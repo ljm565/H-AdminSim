@@ -68,5 +68,10 @@ POLICY_METRIC_VALUE_TYPES = (bool, int, float, str, type(None))
 # Key of an evaluation result mapping result keys to their units (keys starting with '_' are not results)
 POLICY_EVALUATION_UNITS_KEY = '_units'
 
+# Key of an evaluation result naming its headline: the one number a results summary shows for the evaluation
+# (``{'key': <a number result>, 'label': <a few plain words>, 'better': 'higher' | 'lower'}``)
+POLICY_EVALUATION_HEADLINE_KEY = '_headline'
+POLICY_EVALUATION_HEADLINE_BETTER = ('higher', 'lower')
+
 # How a value of an evaluation result is shown (see `evaluation_value_kind`)
 POLICY_EVALUATION_VALUE_KINDS = ('number', 'text', 'categories', 'distribution', 'records', 'other')
