@@ -63,7 +63,7 @@ class SchedulingRule:
 
     def set_blocked(self, pairs: Iterable[tuple[str, str]]) -> frozenset:
         """
-        Set the `(test_code, date)` pairs the current patient may not book (the run's `restrict` policy output).
+        Set the `(test_code, date)` pairs the current patient may not book (the run's `follow_up_restrict` policy output).
 
         Held as rule state so every scheduler call for this patient sees the same feasible set.
 
@@ -79,7 +79,7 @@ class SchedulingRule:
 
     @property
     def blocked(self) -> frozenset:
-        """(test_code, date) pairs the current patient may not book under the run's `restrict` policy."""
+        """(test_code, date) pairs the current patient may not book under the run's `follow_up_restrict` policy."""
         return self._blocked
 
 
@@ -522,7 +522,7 @@ class SchedulingRule:
         Enumerate candidate (device, date, start_iso, end_iso) windows for a single test.
 
         Same-call `extra_busy` bookings, the patient's busy intervals and unavailability are merged into each
-        device's fixed segments; dates blocked by the `restrict` policy (`set_blocked`) are skipped.
+        device's fixed segments; dates blocked by the `follow_up_restrict` policy (`set_blocked`) are skipped.
 
         Args:
             mode (str): 'throughput_max', 'visit_min', or 'stay_min'; `stay_min` keeps every feasible start,

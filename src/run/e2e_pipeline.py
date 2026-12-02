@@ -11,7 +11,7 @@ from h_adminsim.task.opfv_task import OutpatientFirstIntake, OutpatientFirstSche
 from h_adminsim.task.opfu_task import OutpatientFollowUpScheduling
 from h_adminsim.task.fhir_manager import FHIRManager
 from h_adminsim.pipeline import DataGenerator, Simulator, HospitalMAS
-from h_adminsim.policy import pin_policy_config, load_policy_config
+from h_adminsim.policy import pin_policy_config, load_policy_config, task_policy_configs
 from h_adminsim.utils import log
 from h_adminsim.utils.filesys_utils import yaml_save
 from h_adminsim.utils.mas_utils import init_mas_system
@@ -96,9 +96,14 @@ def main(args: Namespace) -> None:
     output_dir = data_generator.save_dir / 'simulation_results'
     s_config.agent_test_data = str(data_generator.save_dir / 'agent_data')
     os.makedirs(output_dir, exist_ok=True)
-    if 'follow_up_visit_scheduling' in args.type:   # policies are used by the follow-up scheduling task only
-        check_policy_requirements(load_policy_config(s_config.schedule_task.get('policy_config')), s_config.agent_test_data)   # the data must hold every patient field the policies require
-        pin_policy_config(s_config.schedule_task, output_dir)   # policy files copied into the run folder; args.yaml and workers use the copies
+    # Each scheduling task's policies: the data must hold every patient field they require, and the policy files are
+    # copied into the run folder (args.yaml and the tasks use the copies)
+    configs = task_policy_configs(s_config.schedule_task)
+    tasks = {'first_visit': 'first_visit_scheduling', 'follow_up_visit': 'follow_up_visit_scheduling'}
+    running = [visit_type for visit_type, t in tasks.items() if t in args.type]
+    for visit_type in running:
+        check_policy_requirements(load_policy_config(configs[visit_type], visit_type), s_config.agent_test_data, visit_type)
+    pin_policy_config(s_config.schedule_task, output_dir, running)
     yaml_save(os.path.join(output_dir, 'args.yaml'), s_config)
     
     # Initialize the admin staff multi-agent system (orchestrator + one staff agent per task)
@@ -147,6 +152,7 @@ def main(args: Namespace) -> None:
             fhir_integration=s_config.integration_with_fhir,
             scheduling_strategy=s_config.schedule_task.scheduling_strategy,
             patient_vllm_endpoint=s_config.vllm_url if use_vllm else None,
+            policy_config=task_policy_configs(s_config.schedule_task)['first_visit'],
         )
         task[_task.name] = _task
     if 'follow_up_visit_scheduling' in args.type:
@@ -162,7 +168,7 @@ def main(args: Namespace) -> None:
             fhir_integration=s_config.integration_with_fhir,
             scheduling_strategy=s_config.schedule_task.scheduling_strategy,
             patient_vllm_endpoint=s_config.vllm_url if use_vllm else None,
-            policy_config=s_config.schedule_task.get('policy_config'),
+            policy_config=task_policy_configs(s_config.schedule_task)['follow_up_visit'],
         )
         task[_task.name] = _task
 

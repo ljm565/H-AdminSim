@@ -511,14 +511,15 @@ class Simulator:
 
     def _collect_metadata(self, environment: HospitalEnvironment) -> dict:
         """
-        Run metadata for the result files: the device operating window and the follow-up policies, metrics and
-        evaluations used (each None without a follow-up scheduling task). Values are cast to built-in types.
+        Run metadata for the result files: the device operating window, the follow-up policies (``policies``) and
+        metrics, the first-visit policies (``first_visit_policies``) and the evaluations of both tasks' configs (each
+        None without the task). Values are cast to built-in types.
 
         Args:
             environment (HospitalEnvironment): The run's environment (operating window).
 
         Returns:
-            dict: ``{'start_hour', 'end_hour', 'time_unit', 'policies', 'metrics', 'evaluations'}``.
+            dict: ``{'start_hour', 'end_hour', 'time_unit', 'policies', 'metrics', 'first_visit_policies', 'evaluations'}``.
         """
         metadata = {
             'start_hour': environment._START_HOUR,
@@ -526,14 +527,19 @@ class Simulator:
             'time_unit': environment._TIME_UNIT,
             'policies': None,
             'metrics': None,
+            'first_visit_policies': None,
             'evaluations': None,
         }
-        task = self.task.get('follow_up_visit_scheduling')
-        policies = getattr(task, 'policies', None)
-        if policies is not None:
-            metadata['policies'] = policies.describe()
-            metadata['metrics'] = policies.describe_metrics()
-            metadata['evaluations'] = policies.describe_evaluations()
+        follow_up = getattr(self.task.get('follow_up_visit_scheduling'), 'policies', None)
+        first_visit = getattr(self.task.get('first_visit_scheduling'), 'policies', None)
+        if follow_up is not None:
+            metadata['policies'] = follow_up.describe()
+            metadata['metrics'] = follow_up.describe_metrics()
+        if first_visit is not None:
+            metadata['first_visit_policies'] = first_visit.describe()
+        evaluations = [e for stack in (follow_up, first_visit) if stack is not None for e in stack.describe_evaluations()]
+        if follow_up is not None or first_visit is not None:
+            metadata['evaluations'] = [e for i, e in enumerate(evaluations) if e not in evaluations[:i]]   # one listed for both tasks once
         return to_builtin_scalar(metadata)
 
 

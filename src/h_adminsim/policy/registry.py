@@ -1,12 +1,18 @@
 from typing import Any
 
 from h_adminsim.registry.errors import PolicyError
-from h_adminsim.registry.policy import POLICY_REQUIRES_PATIENT_PREFIX, POLICY_REQUIRES_METRIC_PREFIX
+from h_adminsim.registry.policy import (
+    POLICY_HOOKS,
+    POLICY_RENAMED_HOOKS,
+    POLICY_REQUIRES_METRIC_PREFIX,
+    POLICY_REQUIRES_PATIENT_PREFIX,
+)
 from h_adminsim.policy.base import Policy
 from h_adminsim.policy.metric import Metric
 from h_adminsim.policy.evaluation import Evaluation
 from h_adminsim.policy.builtin.result_gain import ResultGainPolicy
 from h_adminsim.policy.builtin.capacity_protection import CapacityProtectionPolicy
+from h_adminsim.policy.builtin.asap_advance import AsapAdvancePolicy
 from h_adminsim.utils import colorstr
 
 
@@ -35,7 +41,7 @@ def _validate_requires(cls: type, kind: str) -> None:
 # ----------------------------------------------------------------------------------------------------------------------
 # Policies
 # ----------------------------------------------------------------------------------------------------------------------
-_REGISTRY: dict = {cls.name: cls for cls in (ResultGainPolicy, CapacityProtectionPolicy)}
+_REGISTRY: dict = {cls.name: cls for cls in (ResultGainPolicy, CapacityProtectionPolicy, AsapAdvancePolicy)}
 
 
 
@@ -47,8 +53,9 @@ def validate_policy_class(cls: Any) -> type:
         cls (Any): The candidate class.
 
     Raises:
-        PolicyError: If `cls` is not a `Policy` subclass, has no `name`, implements no hook, or declares metrics in
-                     `requires` without implementing `review` (only `review` sees the metrics).
+        PolicyError: If `cls` is not a `Policy` subclass, has no `name`, defines a hook under its old name (`restrict`,
+                     `review`), implements no hook, or declares metrics in `requires` without implementing a review
+                     hook (only the review hooks see metrics).
 
     Returns:
         type: `cls`.
@@ -59,13 +66,20 @@ def validate_policy_class(cls: Any) -> type:
     if not cls.name:
         raise PolicyError(colorstr("red", f"Policy class `{cls.__qualname__}` needs a non-empty `name`."))
     
+    renamed = [old for old in POLICY_RENAMED_HOOKS if callable(getattr(cls, old, None))]
+    if renamed:
+        hints = ', '.join(f"`{old}` -> `{POLICY_RENAMED_HOOKS[old]}`" for old in renamed)
+        raise PolicyError(colorstr("red", f"Policy `{cls.name}` defines {', '.join(f'`{old}`' for old in renamed)}, the hook "
+                                          f"name(s) before first-visit hooks existed; rename them ({hints})."))
+
     if not cls.hooks():
-        raise PolicyError(colorstr("red", f"Policy `{cls.name}` implements no hook (`restrict` / `review`)."))
+        raise PolicyError(colorstr("red", f"Policy `{cls.name}` implements no hook ({', '.join(f'`{h}`' for h in POLICY_HOOKS)})."))
     
     _validate_requires(cls, 'Policy')
-    if not cls.implements('review') and any(r.startswith(POLICY_REQUIRES_METRIC_PREFIX) for r in cls.requires):
-        raise PolicyError(colorstr("red", f"Policy `{cls.name}` declares metrics in `requires` but does not implement "
-                                          f"`review`, the only hook that sees them."))
+    reviews = cls.implements('follow_up_review') or cls.implements('first_visit_review')
+    if not reviews and any(r.startswith(POLICY_REQUIRES_METRIC_PREFIX) for r in cls.requires):
+        raise PolicyError(colorstr("red", f"Policy `{cls.name}` declares metrics in `requires` but implements no review "
+                                          f"hook (`follow_up_review` / `first_visit_review`), the only hooks that see them."))
     return cls
 
 

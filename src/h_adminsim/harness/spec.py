@@ -18,6 +18,8 @@ from h_adminsim.registry.policy import (
     POLICY_BUILTIN_METRIC_IDS,
     POLICY_CONFIG_API_VERSION,
     POLICY_SUPPORTED_OBJECTIVES,
+    POLICY_FIRST_VISIT_OBJECTIVES,
+    POLICY_FIRST_VISIT_METRIC_IDS,
     POLICY_RESERVED_RECORD_KEYS,
     POLICY_REQUIRES_PATIENT_PREFIX,
     POLICY_REQUIRES_METRIC_PREFIX,
@@ -26,7 +28,7 @@ from h_adminsim.policy.metric import Metric
 from h_adminsim.policy.stack import PolicyStack
 from h_adminsim.policy.base import Policy, Decision
 from h_adminsim.policy.evaluation import Evaluation, RunData
-from h_adminsim.policy.context import RestrictContext, ReviewContext, PatientView, MetricView
+from h_adminsim.policy.context import RestrictContext, ReviewContext, FirstVisitReviewContext, PatientView, MetricView
 from h_adminsim.policy.registry import registered_policies
 from h_adminsim.policy.builder import builtin_policy_config_dir, load_policy_config
 from h_adminsim.tools.negotiation_metrics import NegotiationMetrics
@@ -35,7 +37,8 @@ from h_adminsim.harness.prompts import prompt_contract
 from h_adminsim.harness.validate import load_patient_records, _operating_window, _sample_booking
 from h_adminsim.utils.policy_utils import available_patient_fields
 
-_IMPORT_LINE = "from h_adminsim.policy import Policy, Decision, PolicyError, RestrictContext, ReviewContext"
+_IMPORT_LINE = ("from h_adminsim.policy import Policy, Decision, PolicyError, RestrictContext, ReviewContext, "
+                "FirstVisitReviewContext")
 
 # Built-in metric id -> `NegotiationMetrics` property documenting it
 _METRIC_PROPERTIES = {'gpc': 'gpc', 'tcl': 'tcl', 'G': 'G', 'R': 'R', 'U': 'U', 'U_pref': 'u_pref', 'U_thr': 'u_thr'}
@@ -56,8 +59,9 @@ def system_prompt() -> str:
 
 def bundled_policy_dir() -> str:
     """
-    Directory of the policy configs shipped with the package (``tau.yaml``, ``capacity_protection.yaml``), which a new
-    policy can be listed with under ``schedule_task.policy_config`` (as ``builtin:<name>`` or by path).
+    Directory of the policy configs shipped with the package (``tau.yaml``, ``capacity_protection.yaml``, ``asap.yaml``),
+    which a new policy can be listed with under its task's ``schedule_task.opfu_policy_config`` /
+    ``opfv_policy_config`` (as ``builtin:<name>`` or by path).
 
     Returns:
         str: The directory path.
@@ -145,9 +149,14 @@ def _rules() -> list[str]:
         f"Declare every patient field a hook reads as `'{POLICY_REQUIRES_PATIENT_PREFIX}<field>'` and every metric as "
         f"`'{POLICY_REQUIRES_METRIC_PREFIX}<id>'` in `requires: ClassVar[tuple]` (`preference` needs none). Reading an "
         f"undeclared key raises.",
-        "`restrict` returns `(test_code, date)` pairs (date `'YYYY-MM-DD'`) taken from `ctx.test_capacity` keys.",
-        f"`review` returns a `Decision` or None to abstain. Non-`keep` decisions must use an objective in "
-        f"{list(POLICY_SUPPORTED_OBJECTIVES)}; `negotiate` needs an existing prompt file.",
+        "Hooks are named after the visit they serve: `follow_up_*` for follow-up test scheduling, `first_visit_*` for "
+        "first-visit appointments.",
+        "`follow_up_restrict` returns `(test_code, date)` pairs (date `'YYYY-MM-DD'`) taken from `ctx.test_capacity` keys.",
+        f"`follow_up_review` and `first_visit_review` return a `Decision` or None to abstain. A non-`keep` decision "
+        f"books the hook's objective ({POLICY_SUPPORTED_OBJECTIVES[0]} on follow-up, {POLICY_FIRST_VISIT_OBJECTIVES[0]} "
+        f"on first-visit) unless it names one; `negotiate` needs an existing prompt file.",
+        "The smoke test covers the follow-up hooks only: a `first_visit_review` hook is checked for its definition and "
+        "then needs a test simulation.",
         f"A decision's `record` keys may not reuse {sorted(POLICY_RESERVED_RECORD_KEYS)} or user metric ids.",
         f"Files a policy reads (e.g. its own negotiation prompt) are declared under `assets:` in its config and passed "
         f"as parameter values `'{POLICY_ASSET_PREFIX}<id>'` (resolved to the file path; copied into each run). A "
@@ -184,7 +193,7 @@ def _booking_example(agent_data_path: str, sample_dir: str) -> Optional[dict]:
     booking = _sample_booking(review[0], {}, Decision.keep(), 'none', {}, False, _operating_window(agent_data_path))
     metrics = {k: v for k, v in booking['negotiation_metrics'].items() if not k.startswith('_')}
     return {**booking, 'test': booking['test'][:2], 'negotiation_metrics': metrics,
-            'restrictions': {'<restrict policy id>': [['<test_code>', 'YYYY-MM-DD']]}}
+            'restrictions': {'<follow_up_restrict policy id>': [['<test_code>', 'YYYY-MM-DD']]}}
 
 
 
@@ -226,17 +235,20 @@ def policy_api_spec(agent_data_path: Optional[str] = None,
         'rules': _rules(),
         'policy': inspect.getdoc(Policy),
         'hooks': {
-            'restrict': {**_method(Policy, 'restrict'), 'context': {
+            'follow_up_restrict': {**_method(Policy, 'follow_up_restrict'), 'context': {
                 'name': 'RestrictContext', 'doc': inspect.getdoc(RestrictContext),
                 'methods': [_method(RestrictContext, 'lead_hours')]}},
-            'review': {**_method(Policy, 'review'), 'context': {
+            'follow_up_review': {**_method(Policy, 'follow_up_review'), 'context': {
                 'name': 'ReviewContext', 'doc': inspect.getdoc(ReviewContext), 'methods': []}},
+            'first_visit_review': {**_method(Policy, 'first_visit_review'), 'context': {
+                'name': 'FirstVisitReviewContext', 'doc': inspect.getdoc(FirstVisitReviewContext), 'methods': []}},
         },
         'decision': {
             'doc': inspect.getdoc(Decision),
             'constructors': [_method(Decision, n) for n in POLICY_ACTIONS],
             'actions': list(POLICY_ACTIONS),
-            'objectives': list(POLICY_SUPPORTED_OBJECTIVES),
+            'objectives': {'follow_up_review': list(POLICY_SUPPORTED_OBJECTIVES),
+                           'first_visit_review': list(POLICY_FIRST_VISIT_OBJECTIVES)},
             'reserved_record_keys': sorted(POLICY_RESERVED_RECORD_KEYS),
         },
         'metrics_params': _method(Policy, 'metrics_params'),
@@ -245,6 +257,7 @@ def policy_api_spec(agent_data_path: Optional[str] = None,
             'patient_prefix': POLICY_REQUIRES_PATIENT_PREFIX,
             'metric_prefix': POLICY_REQUIRES_METRIC_PREFIX,
             'builtin_metrics': sorted(POLICY_BUILTIN_METRIC_IDS),
+            'first_visit_metrics': sorted(POLICY_FIRST_VISIT_METRIC_IDS),
             'metrics_overview': inspect.getdoc(NegotiationMetrics),
             'builtin_metric_docs': {m: inspect.getdoc(getattr(NegotiationMetrics, _METRIC_PROPERTIES[m])) or ''
                                     for m in sorted(POLICY_BUILTIN_METRIC_IDS)},
@@ -325,13 +338,14 @@ def _to_markdown(spec: dict) -> str:
     out += [f"Supported objectives: {d['objectives']}", f"Reserved record keys: {d['reserved_record_keys']}", ""]
 
     m = spec['metrics_params']
-    out += ["## `metrics_params` (optional, `review` policies only)"] + _code(f"def {m['signature']}: ...") + [m['doc'], ""]
+    out += ["## `metrics_params` (optional, `follow_up_review` policies only)"] + _code(f"def {m['signature']}: ...") + [m['doc'], ""]
     out += ["## Composition (`PolicyStack`)", spec['composition'], ""]
 
     r = spec['requires']
     out += ["## `requires`",
             f"- Patient fields (`{r['patient_prefix']}<field>`), from {r['patient_fields_origin']}: {r['patient_fields']}",
-            f"- Built-in metrics (`{r['metric_prefix']}<id>`): {r['builtin_metrics']}", "",
+            f"- Built-in metrics (`{r['metric_prefix']}<id>`): follow-up {r['builtin_metrics']}, first-visit "
+            f"{r['first_visit_metrics']} (see `FirstVisitReviewContext`)", "",
             "### Built-in metrics", r['metrics_overview'], ""]
     out += [f"- `{m}`: {' '.join(doc.split())}" for m, doc in r['builtin_metric_docs'].items()]
     out += ["",

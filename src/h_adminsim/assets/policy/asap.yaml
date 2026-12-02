@@ -1,0 +1,12 @@
+# First-visit negotiation policy: the staff decides per patient whether to persuade a patient who asked for a specific
+# doctor, or for a date to start from, toward the department's earliest appointment (`asap`) instead.
+#   The trigger is how many days earlier the earliest appointment starts (`advance_days`); when it is the patient's own
+#   appointment, it is booked as `asap` without asking.
+# List it under `schedule_task.opfv_policy_config`.
+api_version: 1
+policies:
+  - id: asap
+    source: builtin:asap_advance
+    params:
+      mode: threshold                # [threshold, hospital-side, patient-side]
+      advance_threshold_days: 3.0    # Negotiate once the earliest appointment is this many days earlier (threshold mode only)

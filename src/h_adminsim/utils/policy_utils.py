@@ -3,7 +3,7 @@ from collections.abc import Mapping as MappingABC
 from typing import TYPE_CHECKING, Any, Iterable, Optional
 
 from h_adminsim.registry.errors import PolicyError
-from h_adminsim.registry.policy import POLICY_PATIENT_SYMPTOM_FIELDS
+from h_adminsim.registry.policy import POLICY_RENAMED_HOOKS, POLICY_PATIENT_SYMPTOM_FIELDS
 from h_adminsim.utils import colorstr
 from h_adminsim.utils.filesys_utils import get_files, json_load
 
@@ -51,8 +51,9 @@ def thaw(value: Any) -> Any:
 
 def patient_record(gt: dict, test_data: Optional[dict] = None) -> dict:
     """
-    The patient record a policy sees as `ctx.patient`: the follow-up patient's ground-truth entry plus the
-    ``constraint.symptom`` fields listed in `POLICY_PATIENT_SYMPTOM_FIELDS` (``urgency``, ``disease``, ``symptoms``) when present.
+    The patient record a policy sees as `ctx.patient`: the patient's ground-truth entry (follow-up or first visit) plus
+    the ``constraint.symptom`` fields listed in `POLICY_PATIENT_SYMPTOM_FIELDS` (``urgency``, ``disease``, ``symptoms``)
+    when present.
 
     Args:
         gt (dict): The patient's ground-truth entry in the agent data.
@@ -93,6 +94,24 @@ def followup_patient_records(agent_data: dict) -> dict:
 
 
 
+def first_visit_patient_records(agent_data: dict) -> dict:
+    """
+    Patient records of every first-visit patient in one hospital's agent data.
+
+    Args:
+        agent_data (dict): One hospital's agent data.
+
+    Returns:
+        dict: ``{patient name: patient record}`` (see `patient_record`), each patient once.
+    """
+    records = {}
+    for gt, test_data in agent_data.get('agent_data') or []:
+        if gt.get('visit_type') == 'first_visit' and gt.get('patient') not in records:
+            records[gt.get('patient')] = patient_record(gt, test_data)
+    return records
+
+
+
 def available_patient_fields(records: Iterable[dict]) -> set:
     """
     Patient fields present in every record, i.e. the fields a policy may require.
@@ -110,23 +129,27 @@ def available_patient_fields(records: Iterable[dict]) -> set:
 
 
 
-def check_policy_requirements(policies: 'PolicyStack', agent_data_path: str) -> None:
+def check_policy_requirements(policies: 'PolicyStack', agent_data_path: str, visit_type: Optional[str] = None) -> None:
     """
-    Check before a run that every agent data file provides the patient fields the policies require.
-    Files without follow-up patients are skipped.
+    Check before a run that every agent data file provides the patient fields the policies require: the follow-up
+    policies' fields for the follow-up patients, the first-visit policies' for the first-visit ones. Files without
+    patients of a visit type are skipped for it.
 
     Args:
-        policies (PolicyStack): The run's policies.
+        policies (PolicyStack): The run's policies (of one task).
         agent_data_path (str): An agent data JSON file, or a directory of them.
+        visit_type (Optional[str], optional): Check only the patients of this visit type (``'first_visit'`` /
+                                              ``'follow_up_visit'``); None checks both. Defaults to None.
     """
     if not policies.required_patient_fields:
         return
     
     files = [agent_data_path] if agent_data_path.endswith('.json') else get_files(agent_data_path, ext='json')
     for path in files:
-        records = followup_patient_records(json_load(path))
-        if records:
-            policies.check_patient_fields(available_patient_fields(records.values()), where=path)
+        data = json_load(path)
+        for kind, records in (('follow_up_visit', followup_patient_records(data)), ('first_visit', first_visit_patient_records(data))):
+            if records and visit_type in (None, kind):
+                policies.check_patient_fields(available_patient_fields(records.values()), where=path, visit_type=kind)
 
 
 
@@ -139,7 +162,9 @@ def run_policies(metadata: Optional[dict] = None, where: str = 'run') -> list:
         where (str, optional): Label of the run (e.g. its result file), prefixed to error messages. Defaults to 'run'.
 
     Returns:
-        list: One ``{'id', 'name', 'source', 'source_sha256', 'api_version', 'hooks', 'params'}`` per policy, in priority order.
+        list: One ``{'id', 'name', 'source', 'source_sha256', 'api_version', 'hooks', 'params'}`` per policy, in priority
+              order; the hooks of runs made before the first-visit hooks existed (``restrict`` / ``review``) are given
+              their current names.
 
     Raises:
         PolicyError: If the result is pre-plugin (no ``policies``, or ``policy`` still present) or recorded no policies.
@@ -155,14 +180,15 @@ def run_policies(metadata: Optional[dict] = None, where: str = 'run') -> list:
             f"`policies`; remove `policy` when converting the result."))
     if metadata['policies'] is None:
         raise PolicyError(colorstr("red", f"{where}: `_metadata.policies` is empty; the run has no follow-up scheduling task."))
-    return list(metadata['policies'])
+    return [{**p, 'hooks': [POLICY_RENAMED_HOOKS.get(h, h) for h in p.get('hooks') or []]} if isinstance(p, dict) else p
+            for p in metadata['policies']]
 
 
 
 def run_policy_summary(metadata: Optional[dict] = None, where: str = 'run') -> dict:
     """
-    The negotiation mode and urgent capacity protection of a run, read from its ``_metadata.policies``.
-    Review = first `result_gain` policy, else first `review` policy; without one the mode is ``'patient-side'``.
+    The follow-up negotiation mode and urgent capacity protection of a run, read from its ``_metadata.policies``.
+    Review = first `result_gain` policy, else first `follow_up_review` policy; without one the mode is ``'patient-side'``.
 
     Args:
         metadata (Optional[dict], optional): The run's ``_metadata`` block. Defaults to None.
@@ -172,7 +198,7 @@ def run_policy_summary(metadata: Optional[dict] = None, where: str = 'run') -> d
         dict: ``{'mode', 'review', 'capacity_protection', 'policies'}``; ``mode`` is None for a custom review policy without one, ``review``/``capacity_protection`` (params) None when absent.
     """
     policies = run_policies(metadata, where)
-    reviewers = [p for p in policies if 'review' in (p.get('hooks') or [])]
+    reviewers = [p for p in policies if 'follow_up_review' in (p.get('hooks') or [])]
     review = next((p for p in reviewers if p.get('name') == 'result_gain'), reviewers[0] if reviewers else None)
     protection = next((p for p in policies if p.get('name') == 'capacity_protection'), None)
     return {

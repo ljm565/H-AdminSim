@@ -60,34 +60,11 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
     REJECTION_PROMPT = 'follow_up_visit_scheduling/opfu_schedule_patient_rejected_system.txt'
     NOT_FOUND_MESSAGE = "Sorry, we couldn't find your scheduled tests. Could you please check your details again (patient and doctor names)?"
 
-    # Per-round wrappers that hand each negotiation agent the current round + the other party's last line
-    STAFF_NEGOTIATION_TURN = (
-        "[Negotiation round {round}. If your closing rules say this is where you stop negotiating, close the "
-        "conversation now and end your message with the exact control tag those rules name for that close.]\n\n"
-        'This is the patient\'s response: "{utterance}"\n\n'
-        "Reply now, staying strictly within all of your negotiation rules above."
-    )
-    PATIENT_NEGOTIATION_TURN = (
-        "[Negotiation round {round}: the staff keeps pressing you to change your schedule.]\n\n"
-        'This is the staff\'s response: "{utterance}"\n\n'
-        "Reply now, staying strictly within your negotiation behavior and persona above."
-    )
-
     # Lead-in for the closing confirmation
     NEGOTIATION_CLOSING_LEAD = {
         'accepted': "Great — here's how I'll arrange it, then.",
         'forced': "Since getting your results back early matters for your care, I'll go ahead and arrange it this way.",
         'kept': "Of course — I'll book it the way you asked, then.",
-    }
-
-    # Negotiation outcome -> the patient's closing persona. 
-    # `auto` concedes nothing and `kept` books the patient's own preference after the staff gave up, so both close satisfied.
-    NEGOTIATION_CLOSINGS = {
-        'none': 'satisfied',
-        'auto': 'satisfied',
-        'kept': 'satisfied',
-        'accepted': 'conceded',
-        'forced': 'imposed',
     }
 
     def __init__(self,
@@ -140,8 +117,8 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
         self.sanity_checker = sanity_checker
         self.rules = SchedulingRule(metadata, department_data, self.environment, self.fhir_integration)
         self.policies = policies if policies is not None else default_policies()   # the run's scheduling policies (see `h_adminsim.policy`)
-        self._last_decision = None       # latest `review` decision; its prompt drives the persuasion agent
-        self._restrictions = {}          # {restrict policy id: blocked (test_code, date) pairs} for the current patient
+        self._last_decision = None       # latest `follow_up_review` decision; its prompt drives the persuasion agent
+        self._restrictions = {}          # {follow_up_restrict policy id: blocked (test_code, date) pairs} for the current patient
         self.patient_records = patient_records or {}   # {patient name: agent-data record} exposed to policies as `ctx.patient`
         self._negotiation_agent = None   # standalone persuasion agent, built lazily on first negotiation
 
@@ -222,7 +199,7 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
         Standalone persuasion agent used to negotiate the patient toward ``throughput_max``.
 
         Built lazily on first use with the staff's model but its own client (separate token usage), no MAS
-        routing or tools, and the prompt of the `review` policy's ``'negotiate'`` decision.
+        routing or tools, and the prompt of the `follow_up_review` policy's ``'negotiate'`` decision.
 
         Args:
             patient_preference (str): The patient's stated preference for scheduling (e.g., 'visit_min', 'stay_min').
@@ -234,29 +211,15 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
         if self._last_decision is None or not self._last_decision.do_negotiate:
             return None
         if self._negotiation_agent is None:
-            from h_adminsim.agent.scheduling_admin_staff import SchedulingAdminStaffAgent
-            staff = self.scheduling_agent
-            is_managed = ('gpt' in staff.model.lower()) or ('gemini' in staff.model.lower())
-            self._negotiation_agent = SchedulingAdminStaffAgent(
-                target_task='follow_up_visit_scheduling',
-                model=staff.model,
-                use_vllm=not is_managed,
-                vllm_endpoint=getattr(staff.client, 'vllm_endpoint', None),
-                system_prompt_path=self._last_decision.prompt_path,
-                log_verbose=False,
-                temperature=0 if not 'gpt-5' in staff.model.lower() else 1,
-                prompt_kwargs={
-                    'system_prompt': {
-                        'patient_preference': patient_preference,
-                        'patient_preference_explanation': OPFU_PREFERENCE_PHRASE_STAFF[patient_preference],
-                        'dialogue_history': preprocess_dialog(self.dialog_history['test_scheduling'][:-1]),
-                        'time_unit': self._TIME_UNIT,
-                        **negotiation_metrics,
-                        '_P_summary': self._summarize_schedule_for_negotiation(negotiation_metrics['_P']),
-                        '_T_summary': self._summarize_schedule_for_negotiation(negotiation_metrics['_T']),
-                    },
-                },
-            )
+            self._negotiation_agent = self._build_negotiation_agent(self._last_decision.prompt_path, {
+                'patient_preference': patient_preference,
+                'patient_preference_explanation': OPFU_PREFERENCE_PHRASE_STAFF[patient_preference],
+                'dialogue_history': preprocess_dialog(self.dialog_history['test_scheduling'][:-1]),
+                'time_unit': self._TIME_UNIT,
+                **negotiation_metrics,
+                '_P_summary': self._summarize_schedule_for_negotiation(negotiation_metrics['_P']),
+                '_T_summary': self._summarize_schedule_for_negotiation(negotiation_metrics['_T']),
+            })
         return self._negotiation_agent
 
 
@@ -672,7 +635,7 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
         """
         Render per-(test, device) markdown tables of free windows for the reasoning prompt.
 
-        Dates blocked by the `restrict` policy are shown fully booked.
+        Dates blocked by the `follow_up_restrict` policy are shown fully booked.
 
         Args:
             filtered_test_device_information (dict): `{'test': {code: {'duration_hour', 'devices': {device: {'schedule': {date: [...]}}}}}}`.
@@ -699,7 +662,7 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
                             patient_name: str,
                             exclude: Optional[dict] = None) -> frozenset:
         """
-        Hold the `restrict` policies' blocked (test, date) pairs for this patient on the rule (cleared without one).
+        Hold the `follow_up_restrict` policies' blocked (test, date) pairs for this patient on the rule (cleared without one).
 
         Args:
             patient_name (str): The patient's name, for `ctx.patient`.
@@ -708,12 +671,12 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
         Returns:
             frozenset: The blocked `(test_code, date)` pairs now held on the rule.
         """
-        # No `restrict` policy: clear any previous restriction
-        if not self.policies.restrictors:
+        # No `follow_up_restrict` policy: clear any previous restriction
+        if not self.policies.follow_up_restrictors:
             self._restrictions = {}
             return self.rules.set_blocked(())
         
-        # Apply the union of every `restrict` policy
+        # Apply the union of every `follow_up_restrict` policy
         record = self.patient_records[patient_name]
         context = RestrictContext(
             current_time=self.environment.current_time,
@@ -724,22 +687,22 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
             booked_hours=self.environment.booked_test_hours(exclude=exclude),
             patient=record,
         )
-        self._restrictions = self.policies.restrict_by_policy(context)
+        self._restrictions = self.policies.follow_up_restrict_by_policy(context)
         return self.rules.set_blocked(frozenset().union(*self._restrictions.values()))
 
 
     def _restriction_record(self, test_codes: list) -> Optional[dict]:
         """
-        Per-booking record of what each `restrict` policy blocked for this booking's tests (stored as `restrictions`).
+        Per-booking record of what each `follow_up_restrict` policy blocked for this booking's tests (stored as `restrictions`).
 
         Args:
             test_codes (list): The booking's test codes.
 
         Returns:
             Optional[dict]: ``{policy id: [[test_code, date], ...]}`` (sorted; empty lists for policies that blocked none
-                            of these tests), or None without a `restrict` policy.
+                            of these tests), or None without a `follow_up_restrict` policy.
         """
-        if not self.policies.restrictors:
+        if not self.policies.follow_up_restrictors:
             return None
         codes = set(test_codes)
         return {pid: sorted([c, d] for c, d in pairs if c in codes) for pid, pairs in self._restrictions.items()}
@@ -751,7 +714,7 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
                                     test_device_information: Optional[dict] = None,
                                     unavailable: Optional[dict] = None) -> Optional[dict]:
         """
-        Per-booking `capacity_protection` record of the `restrict` policy.
+        Per-booking `capacity_protection` record of the `follow_up_restrict` policy.
 
         When pairs were blocked, `unprotected` is the schedule the same objective gives with nothing blocked.
 
@@ -763,10 +726,10 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
 
         Returns:
             Optional[dict]: `{'blocked': [[code, date], ...], 'objective': preference_type, 'unprotected': {...} | None}`,
-                            or None without a `restrict` policy. `unprotected.tests` keeps each placed test's date and result
+                            or None without a `follow_up_restrict` policy. `unprotected.tests` keeps each placed test's date and result
                             time, so evaluation can compare it with a partial booking on the same tests.
         """
-        if not self.policies.restrictors:
+        if not self.policies.follow_up_restrictors:
             return None
 
         blocked = sorted([code, date] for code, date in self.rules.blocked if code in test_codes)
@@ -1112,7 +1075,7 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
                                        unavailable: Optional[dict] = None) -> dict:
         """
         Compute the negotiation metrics of the preferred schedule vs. the throughput_max counterfactual and record
-        the `review` policy's decision (`negotiation_action` / `do_negotiate` / `decided_by`, plus its own fields).
+        the `follow_up_review` policy's decision (`negotiation_action` / `do_negotiate` / `decided_by`, plus its own fields).
 
         Args:
             patient_preferred_schedule (dict): The preference-based test schedule the staff proposed.
@@ -1128,7 +1091,7 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
         """
         preference = preference or patient_preferred_schedule.get('preference_type')
 
-        # The hospital-fixed constants (e.g. tcl_temperature) come from the `review` policy.
+        # The hospital-fixed constants (e.g. tcl_temperature) come from the `follow_up_review` policy.
         metrics = NegotiationMetrics(
             preference=preference,
             achieved_schedule=self._copy_schedule_for_metrics(patient_preferred_schedule),
@@ -1139,7 +1102,7 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
             **self.policies.metrics_params(preference),
         ).to_dict()
 
-        # User-defined metrics are computed from the built-in ones, then shown to the `review` policies with them
+        # User-defined metrics are computed from the built-in ones, then shown to the `follow_up_review` policies with them
         record = self.patient_records[patient_name]
         context = ReviewContext(
             preference=preference,
@@ -1150,9 +1113,9 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
         custom = self.policies.compute_metrics(context)
         metrics.update(custom)
 
-        # The `review` policy makes the final call: 'keep' (book preferred), 'auto' (book its objective directly), or 'negotiate' (persuade).
-        decision = self.policies.review(replace(context, metrics=metrics) if custom else context)
-        self._last_decision = decision
+        # The `follow_up_review` policy makes the final call: 'keep' (book preferred), 'auto' (book its objective directly), or 'negotiate' (persuade).
+        decision = self.policies.follow_up_review(replace(context, metrics=metrics) if custom else context)
+        self._last_decision, self._negotiation_agent = decision, None    # a new review persuades with its own prompt and schedules
         metrics.update({
             'ti': None,
             **decision.record,  # τ policy's record overrides it with its TI in threshold mode
@@ -1164,24 +1127,6 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
         log(colorstr('cyan', f'[negotiation_metrics] {_metrics}'))
         return metrics
     
-
-    @staticmethod
-    def _wrap_negotiation_turn(template: str, negotiation_round: int, utterance: str) -> str:
-        """
-        Fill a per-round negotiation wrapper (`STAFF_NEGOTIATION_TURN` / `PATIENT_NEGOTIATION_TURN`).
-
-        Uses `str.replace`, so braces in `utterance` are safe; `{round}` is substituted first.
-
-        Args:
-            template (str): Wrapper with `{round}` and `{utterance}` placeholders.
-            negotiation_round (int): 1-based negotiation round.
-            utterance (str): The utterance to wrap.
-
-        Returns:
-            str: The filled wrapper.
-        """
-        return template.replace('{round}', str(negotiation_round)).replace('{utterance}', utterance)
-
 
     def _negotiating(self,
                      patient_preference: str,
@@ -1208,21 +1153,7 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
 
         # Respond to the patient's latest utterance (persuade, or accept with an `#ACCEPT` tag), giving the
         # staff the current round so it can force-close after enough continued refusal.
-        user_prompt = self._wrap_negotiation_turn(
-            self.STAFF_NEGOTIATION_TURN,
-            negotiation_round,
-            self.dialog_history['test_scheduling'][-1]['content'],
-        )
-        _pitch = negotiation_agent(
-            user_prompt=user_prompt,
-            using_multi_turn=True,
-            verbose=False,
-        )
-        pitch = Information(
-            response=_pitch,
-            agent=negotiation_agent.target_task,
-        )
-        return pitch
+        return self._pitch(negotiation_agent, 'test_scheduling', negotiation_round)
 
 
     def _throughput_pred_from_metrics(self,
@@ -1833,7 +1764,7 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
                 for item in pred_schedule['test_schedule']:
                     item['schedule'] = [item.pop('start'), item.pop('end')]
 
-                # What the `restrict` policy blocked for this booking (and what it would have been without)
+                # What the `follow_up_restrict` policy blocked for this booking (and what it would have been without)
                 protection_record = self._capacity_protection_record(
                     booked_preference, [t['code'] for t in gt_data[i]['test']], test_device_information, gt_data[i].get('unavailable'),
                 )

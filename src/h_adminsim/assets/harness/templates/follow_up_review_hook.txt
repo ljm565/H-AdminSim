@@ -1,6 +1,6 @@
-    def review(self, ctx: ReviewContext) -> Optional[Decision]:
+    def follow_up_review(self, ctx: ReviewContext) -> Optional[Decision]:
         """
-        What to do with the patient's proposed schedule.
+        What to do with the follow-up patient's proposed test schedule.
 
         Args:
             ctx (ReviewContext): The proposal and its negotiation metrics.

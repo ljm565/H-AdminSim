@@ -1,17 +1,36 @@
 # Hook names a policy may implement. A policy implements a hook by overriding the method of that name.
-POLICY_HOOKS = ('restrict', 'review')
+POLICY_HOOKS = ('follow_up_restrict', 'follow_up_review', 'first_visit_review')
 
-# What a `review` decision may do with a patient whose proposed schedule differs from the hospital's
+# The hooks of each visit type (the visit type of the patients they see)
+POLICY_VISIT_HOOKS = {
+    'follow_up_visit': ('follow_up_restrict', 'follow_up_review'),
+    'first_visit': ('first_visit_review',),
+}
+
+# Hook names before first-visit policies existed, for a clear error on policy code that still uses them
+POLICY_RENAMED_HOOKS = {'restrict': 'follow_up_restrict', 'review': 'follow_up_review'}
+
+# `schedule_task` keys listing each visit type's policy configs, and the key both shared before
+POLICY_CONFIG_TASK_KEYS = {'first_visit': 'opfv_policy_config', 'follow_up_visit': 'opfu_policy_config'}
+POLICY_CONFIG_OLD_KEY = 'policy_config'
+
+# What a review decision may do with a patient whose proposed schedule differs from the hospital's
 POLICY_ACTIONS = ('keep', 'auto', 'negotiate')
 
-# Objectives the simulation engine can book after an `auto` / `negotiate` decision
+# Objectives the simulation engine can book after an `auto` / `negotiate` decision of `follow_up_review`
 POLICY_SUPPORTED_OBJECTIVES = ('throughput_max',)
+
+# The same for `first_visit_review`: the department's earliest slot
+POLICY_FIRST_VISIT_OBJECTIVES = ('asap',)
+
+# Metrics of a first-visit review: the patient's preferred slot (P) against the department's earliest one (T)
+POLICY_FIRST_VISIT_METRIC_IDS = frozenset({'advance_hours', 'advance_days', 'same_slot', 'doctor_change', 'before_valid_from'})
 
 # Reserved keys
 POLICY_RESERVED_RECORD_KEYS = frozenset({
     'preference', 'gpc', 'tcl', 'G', 'R', 'U', 'U_pref', 'U_thr', '_P', '_T',
     'negotiation_action', 'do_negotiate', 'decided_by', 'negotiation_outcome', 'negotiation_rounds',
-})
+}) | POLICY_FIRST_VISIT_METRIC_IDS
 
 POLICY_METRIC_RESERVED_IDS = frozenset({'ti'})
 
@@ -31,10 +50,11 @@ POLICY_FILE_PREFIX = 'file:'
 POLICY_REQUIRES_PATIENT_PREFIX = 'patient.'
 POLICY_REQUIRES_METRIC_PREFIX = 'metric.'
 
-# Metrics `NegotiationMetrics` computes for every negotiation (`preference` is always readable without declaring it)
+# Metrics `NegotiationMetrics` computes for every follow-up negotiation (`preference` is always readable without
+# declaring it)
 POLICY_BUILTIN_METRIC_IDS = frozenset({'gpc', 'tcl', 'G', 'R', 'U', 'U_pref', 'U_thr'})
 
-# Fields of a follow-up test_data's `constraint.symptom` exposed on `ctx.patient` (agent-data key -> patient field)
+# Fields of a patient's test_data `constraint.symptom` exposed on `ctx.patient` (agent-data key -> patient field)
 POLICY_PATIENT_SYMPTOM_FIELDS = {'urgency': 'urgency', 'disease': 'disease', 'symptom': 'symptoms'}
 
 # Values a user-defined metric may produce (stored in the booking's `negotiation_metrics` record and the result JSON)

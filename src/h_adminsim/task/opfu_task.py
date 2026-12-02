@@ -73,7 +73,9 @@ class OutpatientFollowUpScheduling(OutpatientTask):
             scheduling_strategy (str, optional): ``'reasoning'`` or ``'tool_calling'``. Defaults to 'tool_calling'.
             max_retries (int, optional): Retries of a failed LLM simulation. Defaults to 8.
             patient_vllm_endpoint (Optional[str], optional): vLLM endpoint of the patient model. Defaults to None.
-            policy_config (Optional[Union[str, list]], optional): Policy config file(s) in priority order. Defaults to None.
+            policy_config (Optional[Union[str, list]], optional): Follow-up policy config file(s) in priority order
+                                                                  (``schedule_task.opfu_policy_config``); every policy
+                                                                  must serve a follow-up hook. Defaults to None.
             policies (Optional[PolicyStack], optional): Ready-made policies, instead of `policy_config`. With neither,
                                                         the default (patient-side) policies are used. Defaults to None.
 
@@ -102,7 +104,7 @@ class OutpatientFollowUpScheduling(OutpatientTask):
         if policies is not None and policy_config is not None:
             raise ValueError(colorstr("red", "Pass either `policy_config` or `policies`, not both."))
         self.policy_config = policy_config
-        self.policies = policies if policies is not None else load_policy_config(policy_config)
+        self.policies = policies if policies is not None else load_policy_config(policy_config, 'follow_up_visit')
         self._patient_records_cache, self._patient_records_source_cache = {}, None
 
         # Others

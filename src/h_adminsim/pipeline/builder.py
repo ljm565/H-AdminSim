@@ -6,7 +6,7 @@ from sconf import Config
 from h_adminsim.agent.supervisor import SupervisorAgent
 from h_adminsim.pipeline.h_mas import HospitalMAS
 from h_adminsim.pipeline.simulation import Simulator
-from h_adminsim.policy.builder import load_policy_config, pin_policy_config
+from h_adminsim.policy.builder import load_policy_config, pin_policy_config, task_policy_configs
 from h_adminsim.task.opfu_task import OutpatientFollowUpScheduling
 from h_adminsim.task.opfv_task import OutpatientFirstIntake, OutpatientFirstScheduling
 from h_adminsim.utils.filesys_utils import yaml_save
@@ -30,8 +30,8 @@ def _uses_vllm(model: str) -> bool:
 
 def prepare_run(config: Config, task_types: list[str], output_dir: str) -> None:
     """
-    Prepare a run's output folder: check the follow-up policies against the agent data, copy them into the folder
-    (the config then points at the copies), and save the config as ``args.yaml``.
+    Prepare a run's output folder: check each scheduling task's policies against the agent data, copy them into the
+    folder (the config then points at the copies), and save the config as ``args.yaml``.
 
     Args:
         config (Config): Simulation config (as ``config/agent_simulate.yaml``); its policy list is rewritten.
@@ -39,9 +39,12 @@ def prepare_run(config: Config, task_types: list[str], output_dir: str) -> None:
         output_dir (str): The run's output folder.
     """
     os.makedirs(output_dir, exist_ok=True)
-    if 'follow_up_visit_scheduling' in task_types:   # policies are used by the follow-up scheduling task only
-        check_policy_requirements(load_policy_config(config.schedule_task.get('policy_config')), config.agent_test_data)
-        pin_policy_config(config.schedule_task, output_dir)
+    configs = task_policy_configs(config.schedule_task)
+    tasks = {'first_visit': 'first_visit_scheduling', 'follow_up_visit': 'follow_up_visit_scheduling'}
+    running = [visit_type for visit_type, task in tasks.items() if task in task_types]    # each task uses its own policies
+    for visit_type in running:
+        check_policy_requirements(load_policy_config(configs[visit_type], visit_type), config.agent_test_data, visit_type)
+    pin_policy_config(config.schedule_task, output_dir, running)
     yaml_save(os.path.join(output_dir, 'args.yaml'), config)
 
 
@@ -59,6 +62,7 @@ def build_simulator(config: Config, task_types: list[str], max_patients: Optiona
         Simulator: The simulator; run it on ``config.agent_test_data``.
     """
     task = dict()
+    policy_configs = task_policy_configs(config.schedule_task)
     mas_structure = init_mas_system(
         orchestrator_model=config.task_model,
         orchestrator_vllm_endpoint=config.vllm_url,
@@ -101,6 +105,7 @@ def build_simulator(config: Config, task_types: list[str], max_patients: Optiona
             fhir_integration=config.integration_with_fhir,
             scheduling_strategy=config.schedule_task.scheduling_strategy,
             patient_vllm_endpoint=patient_vllm_endpoint,
+            policy_config=policy_configs['first_visit'],
         )
         task[_task.name] = _task
     if 'follow_up_visit_scheduling' in task_types:
@@ -115,7 +120,7 @@ def build_simulator(config: Config, task_types: list[str], max_patients: Optiona
             fhir_integration=config.integration_with_fhir,
             scheduling_strategy=config.schedule_task.scheduling_strategy,
             patient_vllm_endpoint=patient_vllm_endpoint,
-            policy_config=config.schedule_task.get('policy_config'),
+            policy_config=policy_configs['follow_up_visit'],
         )
         task[_task.name] = _task
 

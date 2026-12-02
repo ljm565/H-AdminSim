@@ -10,7 +10,8 @@ class ApiSpecRequest(BaseModel):
 
 class TemplateRequest(BaseModel):
     class_name: str = Field(..., description="Policy class name, e.g. 'UrgentKeepPolicy'.")
-    hooks: list[str] = Field(['review'], description="Hooks to implement: 'restrict' and/or 'review'.")
+    hooks: list[str] = Field(['follow_up_review'], description="Hooks to implement: 'follow_up_restrict', 'follow_up_review' "
+                                                             "and/or 'first_visit_review'.")
     requires: list[str] = Field([], description="What the hooks read: 'patient.<field>' / 'metric.<id>'.")
     params: dict[str, Any] = Field({}, description='Parameters with default values (bool, int, float or str).')
 

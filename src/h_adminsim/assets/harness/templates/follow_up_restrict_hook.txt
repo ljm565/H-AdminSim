@@ -1,6 +1,6 @@
-    def restrict(self, ctx: RestrictContext) -> set:
+    def follow_up_restrict(self, ctx: RestrictContext) -> set:
         """
-        (test_code, date) pairs this patient may not book.
+        (test_code, date) pairs this follow-up patient may not book.
 
         Args:
             ctx (RestrictContext): Snapshot for the patient about to be scheduled.

@@ -40,8 +40,8 @@ class ResultGainPolicy(Policy):
     requires: ClassVar[tuple] = ('metric.gpc', 'metric.tcl', 'metric.G', 'metric.R')   # G, R, tcl also fill the negotiation prompt
     MODES: ClassVar[tuple] = ('threshold', 'hospital-side', 'patient-side')
     TRIGGER_KNOBS: ClassVar[tuple] = ('trigger_temperature_visit', 'trigger_temperature_stay', 'negotiation_trigger_threshold')
-    COMMON_PROMPT: ClassVar[str] = 'staff_negotiation_policy_common_system.txt'
-    HOSPITAL_PROMPT: ClassVar[str] = 'staff_negotiation_policy_hospital_system.txt'
+    COMMON_PROMPT: ClassVar[str] = 'negotiation/staff_fu_negotiation_policy_common_system.txt'
+    HOSPITAL_PROMPT: ClassVar[str] = 'negotiation/staff_fu_negotiation_policy_hospital_system.txt'
 
     mode: str = 'threshold'
     negotiation_trigger_threshold: float = 1.0
@@ -166,7 +166,7 @@ class ResultGainPolicy(Policy):
         return 'negotiate' if ti >= self.negotiation_trigger_threshold else 'keep'
 
 
-    def review(self, ctx: ReviewContext) -> Decision:
+    def follow_up_review(self, ctx: ReviewContext) -> Decision:
         """
         Trigger index and decision, with the index computed once so the recorded ``ti`` is exactly the value the
         decision used (None on the extremes, which never read it).

@@ -228,7 +228,7 @@ class MetricView(_DeclaredView):
 @dataclass(frozen=True)
 class RestrictContext:
     """
-    Read-only snapshot a `restrict` hook sees for the patient about to be scheduled.
+    Read-only snapshot a `follow_up_restrict` hook sees for the follow-up patient about to be scheduled.
 
     Fields:
         current_time: Hospital time (ISO 8601).
@@ -332,7 +332,7 @@ class RestrictContext:
 @dataclass(frozen=True)
 class ReviewContext:
     """
-    Read-only snapshot a `review` hook sees once the staff proposed a schedule.
+    Read-only snapshot a `follow_up_review` hook sees once the staff proposed a follow-up test schedule.
 
     Fields:
         preference: The objective the proposed schedule was built with (``'visit_min'``, ``'stay_min'``, ...).
@@ -406,3 +406,80 @@ class ReviewContext:
             patient.setdefault('urgency', data['urgency'])
         return cls(preference=data.get('preference'), metrics=data.get('metrics') or {},
                    patient=patient, schedules=data.get('schedules') or {})
+
+
+
+@dataclass(frozen=True)
+class FirstVisitReviewContext:
+    """
+    Read-only snapshot a `first_visit_review` hook sees once the staff proposed a first-visit appointment for a patient
+    who prefers a doctor or a date to start from.
+
+    Fields:
+        preference: The patient's preference the proposal was made for (``'doctor'`` or ``'date'``).
+        metrics: The proposal against the department's earliest appointment (`MetricView`), as in
+            `POLICY_FIRST_VISIT_METRIC_IDS`: ``advance_hours`` / ``advance_days`` (how much earlier the earliest one
+            starts), ``same_slot`` (it is the proposal itself), ``doctor_change`` (it is with another doctor) and
+            ``before_valid_from`` (it is before the date a ``'date'`` patient named), plus ``preference``. A policy
+            reads only the metrics it declared in `requires` (and ``preference``).
+        patient: The patient's agent-data record (`PatientView`), including ``urgency``; a policy reads only the fields
+            it declared in `requires` (see `patient_record` for the fields).
+        schedules: ``{'preferred': ..., 'hospital': ...}`` — the proposed appointment and the department's earliest one
+            (``doctor``, ``date``, ``start``, ``end``, ``starts_at`` as ISO time), read-only.
+    """
+    preference: Optional[str]
+    metrics: Mapping = field(default_factory=dict)
+    patient: Mapping = field(default_factory=dict)
+    schedules: Mapping = field(default_factory=dict)
+
+
+    def __post_init__(self):
+        if not isinstance(self.metrics, MetricView):
+            public = {k: v for k, v in dict(self.metrics or {}).items() if not k.startswith('_')}
+            public.setdefault('preference', self.preference)
+            object.__setattr__(self, 'metrics', MetricView(public))
+        if not isinstance(self.patient, PatientView):
+            object.__setattr__(self, 'patient', PatientView(self.patient))
+        object.__setattr__(self, 'schedules', deep_freeze(dict(self.schedules or {})))
+
+
+    def for_policy(self, policy: "Policy") -> "FirstVisitReviewContext":
+        """
+        The context as `policy` sees it: `patient` and `metrics` restricted to what the policy declared in `requires`
+        (``preference`` stays readable).
+
+        Args:
+            policy (Policy): The policy about to read the context.
+
+        Returns:
+            FirstVisitReviewContext: The restricted copy.
+        """
+        return replace(self,
+                       patient=self.patient.restricted_to(_declared(policy, PatientView.PREFIX), policy.id),
+                       metrics=self.metrics.restricted_to(_declared(policy, MetricView.PREFIX) | {'preference'}, policy.id))
+
+
+    def to_dict(self) -> dict:
+        """
+        JSON-serializable form.
+
+        Returns:
+            dict: The context's fields.
+        """
+        return {'preference': self.preference, 'metrics': self.metrics.to_dict(),
+                'patient': self.patient.to_dict(), 'schedules': thaw(self.schedules)}
+
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "FirstVisitReviewContext":
+        """
+        Rebuild a context saved by `to_dict`.
+
+        Args:
+            data (dict): The saved form.
+
+        Returns:
+            FirstVisitReviewContext: The context.
+        """
+        return cls(preference=data.get('preference'), metrics=data.get('metrics') or {},
+                   patient=dict(data.get('patient') or {}), schedules=data.get('schedules') or {})

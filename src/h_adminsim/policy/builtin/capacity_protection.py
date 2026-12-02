@@ -77,7 +77,7 @@ class CapacityProtectionPolicy(Policy):
         return (1 - self.ratio) * capacity_hours
 
 
-    def restrict(self, ctx: RestrictContext) -> set:
+    def follow_up_restrict(self, ctx: RestrictContext) -> set:
         """
         A `normal` patient is blocked from a protected date of a test once the hours already booked there plus this
         test's duration would exceed the booking limit; `urgent` patients are never blocked. Closed days (no capacity)

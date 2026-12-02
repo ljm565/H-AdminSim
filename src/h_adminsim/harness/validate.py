@@ -258,7 +258,7 @@ def _never_active_message(policy_id: str, hook: str, samples: int, ranges: Optio
 
     Args:
         policy_id (str): The policy id.
-        hook (str): ``'restrict'`` or ``'review'``.
+        hook (str): ``'follow_up_restrict'`` or ``'follow_up_review'``.
         samples (int): Number of samples.
         ranges (Optional[dict], optional): ``{metric id: summarize_values(...)}`` of the metrics the policy reads, over
                                            the samples. Defaults to None.
@@ -268,8 +268,8 @@ def _never_active_message(policy_id: str, hook: str, samples: int, ranges: Optio
     Returns:
         str: The message.
     """
-    what = (f"`{policy_id}`.restrict blocked no (test_code, date) pair in any of the {samples} samples" if hook == 'restrict'
-            else f"`{policy_id}`.review abstained (returned None) in all {samples} samples")
+    what = (f"`{policy_id}`.follow_up_restrict blocked no (test_code, date) pair in any of the {samples} samples" if hook == 'follow_up_restrict'
+            else f"`{policy_id}`.follow_up_review abstained (returned None) in all {samples} samples")
     text = what + '.'
     if ranges:
         text += f" In the samples, {', '.join(_range_text(m, v) for m, v in ranges.items())}."
@@ -286,17 +286,17 @@ def _never_active_message(policy_id: str, hook: str, samples: int, ranges: Optio
 
 def _decision(policy: Policy, ctx: ReviewContext) -> Optional[Decision]:
     """
-    What a `review` policy decides when asked alone. Errors count as abstaining, since the stack run reports them.
+    What a `follow_up_review` policy decides when asked alone. Errors count as abstaining, since the stack run reports them.
 
     Args:
-        policy (Policy): The `review` policy.
+        policy (Policy): The `follow_up_review` policy.
         ctx (ReviewContext): The context, with every metric the stack computed.
 
     Returns:
         Optional[Decision]: Its decision, or None if it abstains (or fails).
     """
     try:
-        decision = policy.review(ctx.for_policy(policy))
+        decision = policy.follow_up_review(ctx.for_policy(policy))
     except Exception:
         return None
     return decision if isinstance(decision, Decision) else None
@@ -328,12 +328,12 @@ def _check_prompts(stack: PolicyStack, negotiated: dict, report: Report) -> None
 
 def _report_review_conflicts(ids: list, would: Counter, decided: Counter, both: Counter, samples: int, report: Report) -> None:
     """
-    Warn about `review` policies competing for the same patients: a lower-priority policy hidden by higher ones
+    Warn about `follow_up_review` policies competing for the same patients: a lower-priority policy hidden by higher ones
     (``review_shadowed``), or two policies that both decide some patients (``review_overlap``). Each warning lists the
     options the user can pick from.
 
     Args:
-        ids (list): The `review` policy ids in priority order.
+        ids (list): The `follow_up_review` policy ids in priority order.
         would (Counter): Samples each policy decides when asked alone.
         decided (Counter): Samples each policy actually decided in the stack.
         both (Counter): ``{(higher id, lower id): samples both would decide}``.
@@ -395,18 +395,18 @@ def _smoke(stack: PolicyStack, report: Report, review_ctxs: list, restrict_ctxs:
         return False, None
 
     smoke = report.info.setdefault('smoke', {})
-    if stack.restrictors:
-        blocked = {p.id: [] for p in stack.restrictors}
+    if stack.follow_up_restrictors:
+        blocked = {p.id: [] for p in stack.follow_up_restrictors}
         shared = Counter()      # (a, b) -> samples where both block some same pair
         shared_pairs = Counter()
         for i, (ctx, tag) in enumerate(restrict_ctxs):
             label = f"restrict sample {i}" + (f" ({tag})" if tag else '')
-            ok, first = run(lambda: stack.restrict_by_policy(ctx), label)
+            ok, first = run(lambda: stack.follow_up_restrict_by_policy(ctx), label)
             if not ok:
                 continue
-            ok, second = run(lambda: stack.restrict_by_policy(ctx), label)
+            ok, second = run(lambda: stack.follow_up_restrict_by_policy(ctx), label)
             if ok and first != second:
-                note('warning', 'nondeterministic', "`restrict` returned different pairs for the same input; hooks must be "
+                note('warning', 'nondeterministic', "`follow_up_restrict` returned different pairs for the same input; hooks must be "
                                                     "pure functions of `ctx` (no randomness, no state).", label)
             for pid, pairs in first.items():
                 blocked[pid].append(len(pairs))
@@ -426,19 +426,19 @@ def _smoke(stack: PolicyStack, report: Report, review_ctxs: list, restrict_ctxs:
         if not any(level == 'error' for level, *_ in problems):     # a failing hook says nothing about its conditions
             for pid, counts in blocked.items():
                 if counts and not any(counts):
-                    report.warning('never_active', _never_active_message(pid, 'restrict', len(restrict_ctxs)))
+                    report.warning('never_active', _never_active_message(pid, 'follow_up_restrict', len(restrict_ctxs)))
         for (a, b), n in shared.items():
             report.warning('restrict_overlap',
                            f"`{a}` and `{b}` block the same (test_code, date) pairs on {n} of {len(restrict_ctxs)} samples "
                            f"({shared_pairs[(a, b)]} pairs). Blocks are combined, so both apply; check that neither was "
                            f"meant to allow what the other blocks.")
 
-    if stack.reviewers or stack.metrics:
+    if stack.follow_up_reviewers or stack.metrics:
         outcomes, values = Counter(), {m.id: [] for m in stack.metrics}
         would, decided, both = Counter(), Counter(), Counter()   # per policy / per (higher, lower) pair
         negotiated = {}   # prompt path -> record keys of the decisions negotiating with it
         read = {p.id: [r[len(POLICY_REQUIRES_METRIC_PREFIX):] for r in p.requires if r.startswith(POLICY_REQUIRES_METRIC_PREFIX)]
-                for p in stack.reviewers}
+                for p in stack.follow_up_reviewers}
         seen = {m: [] for ids in read.values() for m in ids}     # values of the metrics the policies read
         for i, (ctx, tag) in enumerate(review_ctxs):
             label = f"review sample {i}" + (f" ({tag})" if tag else '')
@@ -448,19 +448,19 @@ def _smoke(stack: PolicyStack, report: Report, review_ctxs: list, restrict_ctxs:
             for key, value in custom.items():
                 values[key].append(value)
             full = replace(ctx, metrics={**ctx.metrics.to_dict(), **custom}) if custom else ctx
-            ok, first = run(lambda: stack.review(full), label)
+            ok, first = run(lambda: stack.follow_up_review(full), label)
             if not ok:
                 continue
-            ok, second = run(lambda: stack.review(full), label)
+            ok, second = run(lambda: stack.follow_up_review(full), label)
             if ok and first != second:
-                note('warning', 'nondeterministic', "`review` returned different decisions for the same input; hooks must "
+                note('warning', 'nondeterministic', "`follow_up_review` returned different decisions for the same input; hooks must "
                                                     "be pure functions of `ctx` (no randomness, no state).", label)
             outcomes[f"{first.decided_by}: {first.action}" if first.decided_by else 'keep (every policy abstained)'] += 1
             decided[first.decided_by] += 1
             current = full.metrics.to_dict()
             for m in seen:
                 seen[m].append(current.get(m))
-            alone = {p.id: _decision(p, full) for p in stack.reviewers}   # what each would decide if asked alone
+            alone = {p.id: _decision(p, full) for p in stack.follow_up_reviewers}   # what each would decide if asked alone
             for d in alone.values():
                 if d is not None and d.action == 'negotiate' and d.prompt_path:
                     negotiated.setdefault(d.prompt_path, set()).update(d.record)
@@ -477,15 +477,15 @@ def _smoke(stack: PolicyStack, report: Report, review_ctxs: list, restrict_ctxs:
                                        f"Metric `{key}` has the same value ({values[key][0]!r}) on all {summary['samples']} "
                                        f"samples, so it cannot tell patients apart. Check what it reads and how it "
                                        f"computes the value.")
-        if len(stack.reviewers) > 1:
-            smoke['review']['would_decide_alone'] = {p.id: would[p.id] for p in stack.reviewers}
-            _report_review_conflicts([p.id for p in stack.reviewers], would, decided, both, len(review_ctxs), report)
+        if len(stack.follow_up_reviewers) > 1:
+            smoke['review']['would_decide_alone'] = {p.id: would[p.id] for p in stack.follow_up_reviewers}
+            _report_review_conflicts([p.id for p in stack.follow_up_reviewers], would, decided, both, len(review_ctxs), report)
         if not any(level == 'error' for level, *_ in problems):     # a failing hook says nothing about its conditions
-            for p in stack.reviewers:
+            for p in stack.follow_up_reviewers:
                 if not would[p.id]:
                     ranges = {m: summarize_values(seen[m]) for m in read[p.id]}
-                    others = [o.id for o in stack.reviewers if o.id != p.id]
-                    report.warning('never_active', _never_active_message(p.id, 'review', len(review_ctxs), ranges, others))
+                    others = [o.id for o in stack.follow_up_reviewers if o.id != p.id]
+                    report.warning('never_active', _never_active_message(p.id, 'follow_up_review', len(review_ctxs), ranges, others))
         _check_prompts(stack, negotiated, report)
 
     for (level, code, message, where), samples in problems.items():
@@ -507,7 +507,7 @@ def _sample_booking(ctx: ReviewContext, custom: dict, decision: Decision, outcom
         outcome (str): The negotiation outcome to record (``'none'``, ``'auto'``, ``'accepted'`` or ``'kept'``); the
                        hospital schedule is booked on ``'auto'`` / ``'accepted'``, the preferred one otherwise.
         restrictions (dict): ``{restrict policy id: [[test_code, date], ...]}`` for the booking's tests.
-        protected (bool): Whether the run has `restrict` policies (a ``capacity_protection`` record is written).
+        protected (bool): Whether the run has `follow_up_restrict` policies (a ``capacity_protection`` record is written).
         time (dict): The operating window (``start_hour``, ``time_unit``).
 
     Returns:
@@ -551,7 +551,7 @@ def _sample_run(stack: PolicyStack, review_ctxs: list, restrict_ctxs: list, reco
     """
     A synthetic finished run for smoke-testing evaluations: one booking per review sample, booked as the stack decides
     (`keep` books the preferred schedule, `auto` the hospital one, `negotiate` alternates an accepted and a kept
-    negotiation), with the restrictions the `restrict` policies place on its tests. Samples whose hooks fail are left
+    negotiation), with the restrictions the `follow_up_restrict` policies place on its tests. Samples whose hooks fail are left
     out (the hook smoke test reports them).
 
     Args:
@@ -569,7 +569,7 @@ def _sample_run(stack: PolicyStack, review_ctxs: list, restrict_ctxs: list, reco
     for i, ctx in enumerate(review_ctxs):
         try:
             custom = stack.compute_metrics(ctx)
-            decision = stack.review(replace(ctx, metrics={**ctx.metrics.to_dict(), **custom}) if custom else ctx)
+            decision = stack.follow_up_review(replace(ctx, metrics={**ctx.metrics.to_dict(), **custom}) if custom else ctx)
         except Exception:
             continue
         if decision.action == 'negotiate':
@@ -578,14 +578,14 @@ def _sample_run(stack: PolicyStack, review_ctxs: list, restrict_ctxs: list, reco
         else:
             outcome = 'auto' if decision.action == 'auto' else 'none'
         restrictions = {}
-        if stack.restrictors and restrict_ctxs:
+        if stack.follow_up_restrictors and restrict_ctxs:
             codes = {t['code'] for t in (ctx.schedules.get('preferred') or {}).get('test_schedule') or []}
             try:
-                blocked = stack.restrict_by_policy(replace(restrict_ctxs[i % len(restrict_ctxs)], patient=ctx.patient.to_dict()))
+                blocked = stack.follow_up_restrict_by_policy(replace(restrict_ctxs[i % len(restrict_ctxs)], patient=ctx.patient.to_dict()))
             except Exception:
                 blocked = {}
             restrictions = {pid: sorted([c, d] for c, d in pairs if c in codes) for pid, pairs in blocked.items()}
-        booking = _sample_booking(ctx, custom, decision, outcome, restrictions, bool(stack.restrictors), time)
+        booking = _sample_booking(ctx, custom, decision, outcome, restrictions, bool(stack.follow_up_restrictors), time)
         run_records.append({'gt': ctx.patient.to_dict(), 'pred': booking, 'status': True, 'status_code': 'pass'})
     metadata = {**time, 'policies': stack.describe(), 'metrics': stack.describe_metrics(),
                 'evaluations': stack.describe_evaluations()}
@@ -781,6 +781,10 @@ def _smoke_with_data(stack: PolicyStack, report: Report, agent_data_path: str, s
     report.info['samples'] = {'review': len(review_ctxs), 'restrict': len(restrict_ctxs),
                               'digest': agent_data_digest(agent_data_path)[:12]}
     _smoke(stack, report, review_ctxs, restrict_ctxs, records)
+    for p in stack.first_visit_reviewers:
+        report.warning('first_visit_untested', f"`{p.id}`.first_visit_review is not smoke-tested (the samples are follow-up "
+                                               f"ones): it was checked for its definition only, so run a test simulation "
+                                               f"of first visits before relying on it.")
     if stack.evaluations:
         window = _operating_window(agent_data_path)
         capacity = capacity_table(_first_hospital(agent_data_path), window['start_hour'], window['end_hour'])

@@ -21,8 +21,9 @@ from h_adminsim.registry.policy import (
 
 # Names each hook's code imports: (from h_adminsim.policy, from typing)
 _HOOK_IMPORTS = {
-    'restrict': (('RestrictContext',), ()),
-    'review': (('Decision', 'ReviewContext'), ('Optional',)),
+    'follow_up_restrict': (('RestrictContext',), ()),
+    'follow_up_review': (('Decision', 'ReviewContext'), ('Optional',)),
+    'first_visit_review': (('Decision', 'FirstVisitReviewContext'), ('Optional',)),
 }
 
 # Python type names of the scalar parameter types a template accepts
@@ -129,7 +130,7 @@ def _config(kind: str, name: str, file_name: str, class_name: str, params: dict)
 
 
 def policy_template(class_name: str,
-                    hooks: Iterable[str] = ('review',),
+                    hooks: Iterable[str] = ('follow_up_review',),
                     name: Optional[str] = None,
                     requires: Iterable[str] = (),
                     params: Optional[dict] = None,
@@ -140,7 +141,7 @@ def policy_template(class_name: str,
 
     Args:
         class_name (str): The policy class name (e.g. ``'UrgentKeepPolicy'``).
-        hooks (Iterable[str], optional): Hooks to implement. Defaults to ('review',).
+        hooks (Iterable[str], optional): Hooks to implement. Defaults to ('follow_up_review',).
         name (Optional[str], optional): The policy `name` (and config id). Defaults to the snake-case class name.
         requires (Iterable[str], optional): The `requires` entries (``'patient.<field>'`` / ``'metric.<id>'``).
                                             Defaults to ().

@@ -12,9 +12,12 @@ from h_adminsim.registry.errors import PolicyError
 from h_adminsim.registry.policy import (
     POLICY_ENTRY_KEYS,
     POLICY_FILE_PREFIX,
+    POLICY_VISIT_HOOKS,
     POLICY_ASSET_PREFIX,
-    POLICY_BUILTIN_PREFIX,
     POLICY_CONFIG_KEYS,
+    POLICY_BUILTIN_PREFIX,
+    POLICY_CONFIG_OLD_KEY,
+    POLICY_CONFIG_TASK_KEYS,
     POLICY_CONFIG_API_VERSION,
 )
 from h_adminsim.policy.base import Policy
@@ -349,7 +352,7 @@ def build_evaluation(source: str,
 def default_policies() -> PolicyStack:
     """
     Policies of a run with no policy config: a `result_gain` policy in ``'patient-side'`` mode, so the staff never
-    negotiates, and no `restrict` policy, so nothing is restricted.
+    negotiates, and no `follow_up_restrict` policy, so nothing is restricted.
 
     Returns:
         PolicyStack: The default policies.
@@ -470,7 +473,7 @@ def _build_entries(entries: list[dict], kind: str, builder: Callable, base_dir: 
 
 
 
-def _entries_to_policies(data: dict, base_dir: str, where: str) -> tuple:
+def _entries_to_policies(data: dict, base_dir: str, where: str, evaluations_only: bool = False) -> tuple:
     """
     Build the policies, metrics and evaluations listed in one parsed policy config file, in file order.
 
@@ -478,6 +481,8 @@ def _entries_to_policies(data: dict, base_dir: str, where: str) -> tuple:
         data (dict): The parsed YAML of one policy config file (``{'api_version': 1, 'policies': [...], 'metrics': [...]}``).
         base_dir (str): Directory relative ``file:`` sources are resolved against (the YAML file's own directory).
         where (str): Label of the config (e.g. its path), prefixed to error messages.
+        evaluations_only (bool, optional): Build only the evaluations (the policies and metrics come back empty).
+                                           Defaults to False.
 
     Raises:
         PolicyError: If the config is not a mapping, has unknown keys or a wrong `api_version`.
@@ -496,17 +501,19 @@ def _entries_to_policies(data: dict, base_dir: str, where: str) -> tuple:
         raise PolicyError(colorstr("red", f"{where}: `api_version` must be {POLICY_CONFIG_API_VERSION}, got {data.get('api_version')!r}."))
 
     assets = _config_assets(data, base_dir, where)
+    evaluations = _build_entries(data.get('evaluations') or [], 'evaluations', build_evaluation, base_dir, where, assets)
+    if evaluations_only:
+        return [], [], evaluations
     policies = _build_entries(data.get('policies') or [], 'policies', build_policy, base_dir, where, assets)
     metrics = _build_entries(data.get('metrics') or [], 'metrics', build_metric, base_dir, where, assets)
-    evaluations = _build_entries(data.get('evaluations') or [], 'evaluations', build_evaluation, base_dir, where, assets)
     
     return policies, metrics, evaluations
 
 
 
-def load_policy_config(paths: Optional[Union[str, os.PathLike, list]] = None) -> PolicyStack:
+def load_policy_config(paths: Optional[Union[str, os.PathLike, list]] = None, visit_type: Optional[str] = None) -> PolicyStack:
     """
-    Load one or more policy config YAML files into the run's policies.
+    Load one or more policy config YAML files into the run's policies (of one visit type's scheduling task).
 
     Several files are applied in the given order (priority order: the first file's policies come first), so
     independent policies such as `capacity_protection.yaml` and `tau.yaml` can be kept in separate files. A file is a
@@ -534,56 +541,138 @@ def load_policy_config(paths: Optional[Union[str, os.PathLike, list]] = None) ->
 
     Args:
         paths (Optional[Union[str, os.PathLike, list]], optional): A policy config file (path or ``builtin:<name>``),
-            or a list of them in priority order. None (or an empty list) builds `default_policies()`. Defaults to None.
+            or a list of them in priority order. None (or an empty list) builds `default_policies()` (for first
+            visits: no policy). Defaults to None.
+        visit_type (Optional[str], optional): ``'first_visit'`` or ``'follow_up_visit'``: the task the configs are
+            listed for (`POLICY_CONFIG_TASK_KEYS`), whose hooks every policy must implement; metrics serve follow-ups
+            only. None loads them as they are. Defaults to None.
 
     Raises:
-        PolicyError: If a file is missing (or not a shipped ``builtin:`` config) or is not valid YAML.
+        PolicyError: If a file is missing (or not a shipped ``builtin:`` config) or is not valid YAML, or a policy (or
+                     metric) is listed for a visit type it does not serve.
 
     Returns:
         PolicyStack: The run's policies and metrics.
     """
     paths = _config_paths(paths)
     if not paths:
-        return default_policies()
+        return PolicyStack() if visit_type == 'first_visit' else default_policies()
 
     policies, metrics, evaluations = [], [], []
     for path in paths:
-        if not os.path.isfile(path):
-            raise PolicyError(colorstr("red", f"Policy config not found: {path}"))
-        
-        with open(path) as f:
-            try:
-                data = yaml.safe_load(f)
-            except yaml.YAMLError as e:
-                raise PolicyError(colorstr("red", f"Invalid YAML in policy config {path}: {e}")) from e
-        
-        file_policies, file_metrics, file_evaluations = _entries_to_policies(data, os.path.dirname(path), path)
+        file_policies, file_metrics, file_evaluations = _entries_to_policies(_read_config(path), os.path.dirname(path), path)
         policies.extend(file_policies)
         metrics.extend(file_metrics)
         evaluations.extend(file_evaluations)
-    
+
+    if visit_type is not None:
+        key, hooks = POLICY_CONFIG_TASK_KEYS[visit_type], POLICY_VISIT_HOOKS[visit_type]
+        stray = [p.id for p in policies if not any(p.implements(h) for h in hooks)]
+        if stray:
+            raise PolicyError(colorstr("red", f"`{key}` lists policies without a {visit_type.replace('_', '-')} hook "
+                                              f"({', '.join(hooks)}): {stray}; list them for the task they serve."))
+        if metrics and visit_type == 'first_visit':
+            raise PolicyError(colorstr("red", f"`{key}` lists metrics {[m.id for m in metrics]}, which serve follow-up "
+                                              f"negotiations only; list their config under `{POLICY_CONFIG_TASK_KEYS['follow_up_visit']}`."))
     return PolicyStack(policies, metrics=metrics, evaluations=evaluations)
 
 
 
+def task_policy_configs(schedule_task: Any) -> dict:
+    """
+    The policy configs a simulation config lists for each visit type's scheduling task.
+
+    Args:
+        schedule_task (Any): The ``schedule_task`` section of the simulation config (a mapping).
+
+    Raises:
+        PolicyError: If it still uses the single list both tasks shared (``policy_config``).
+
+    Returns:
+        dict: ``{visit type: the listed config(s), or None}`` for ``'first_visit'`` and ``'follow_up_visit'``.
+    """
+    if schedule_task.get(POLICY_CONFIG_OLD_KEY) is not None:
+        raise PolicyError(colorstr("red", f"`schedule_task.{POLICY_CONFIG_OLD_KEY}` was split per task: list first-visit "
+                                          f"policies under `{POLICY_CONFIG_TASK_KEYS['first_visit']}` and follow-up ones under "
+                                          f"`{POLICY_CONFIG_TASK_KEYS['follow_up_visit']}`."))
+    return {visit_type: schedule_task.get(key) or None for visit_type, key in POLICY_CONFIG_TASK_KEYS.items()}
+
+
+
+def load_evaluations(paths: Union[str, os.PathLike, list]) -> list:
+    """
+    The user-defined evaluations listed in policy config files, built without their policies and metrics: an evaluation
+    reads only what a run recorded, so it runs even when the run's pinned policy code no longer loads (e.g. it still
+    uses a renamed hook).
+
+    Args:
+        paths (Union[str, os.PathLike, list]): A policy config file, or a list of them in priority order.
+
+    Raises:
+        PolicyError: If a file is missing or not valid YAML, an evaluation cannot be built, or two different ones share
+                     an id (the same one listed twice is loaded once).
+
+    Returns:
+        list: The evaluations in order.
+    """
+    evaluations, seen = [], set()
+    for path in _config_paths(paths):
+        for e in _entries_to_policies(_read_config(path), os.path.dirname(path), path, evaluations_only=True)[2]:
+            key = (e.id, e.name, e.source_sha256 or e.source, repr(sorted(e.params().items())))
+            if key not in seen:     # the same evaluation pinned for both tasks (a config listed in both lists)
+                seen.add(key)
+                evaluations.append(e)
+    return PolicyStack(evaluations=evaluations).evaluations     # checks the ids
+
+
+
+def _read_config(path: str) -> dict:
+    """
+    The parsed YAML of one policy config file.
+
+    Args:
+        path (str): The file.
+
+    Raises:
+        PolicyError: If the file is missing or not valid YAML.
+
+    Returns:
+        dict: The parsed content (checked by `_entries_to_policies`).
+    """
+    if not os.path.isfile(path):
+        raise PolicyError(colorstr("red", f"Policy config not found: {path}"))
+    with open(path) as f:
+        try:
+            return yaml.safe_load(f)
+        except yaml.YAMLError as e:
+            raise PolicyError(colorstr("red", f"Invalid YAML in policy config {path}: {e}")) from e
+
+
+
 def snapshot_policy_config(paths: Union[str, os.PathLike, list],
-                           output_dir: Union[str, os.PathLike]) -> Optional[list]:
+                           output_dir: Union[str, os.PathLike],
+                           prefix: str = '',
+                           visit_type: Optional[str] = None) -> Optional[list]:
     """
     Validate the policy config files before a run starts (so a broken config fails before any worker spawns) and copy
     them into `output_dir/policy/`, so the run folder alone holds the exact policies (and the asset files they read) it
     used and can be re-run.
 
-    Each config file becomes ``NN_<name>.yaml`` (``NN`` = its priority position). The Python file of every ``file:``
-    source is copied next to it as ``NN_<file>.py`` and the copied YAML's ``source`` is rewritten to point at that copy
+    Each config file becomes ``<prefix>NN_<name>.yaml`` (``NN`` = its priority position). The Python file of every
+    ``file:`` source is copied next to it as ``<prefix>NN_<file>.py`` and the copied YAML's ``source`` is rewritten to point at that copy
     (such a YAML is re-written from its parsed content, so its comments are not kept; a YAML with only ``builtin:``
     sources is copied byte for byte). Config files that already live in `output_dir/policy/` (e.g. when re-running
     from a saved ``args.yaml``) are used as they are. The snapshot is loaded once more at the end, to make sure it runs
     on its own.
 
     Args:
-        paths (Union[str, os.PathLike, list]): A policy config file, or a list of them in priority order (the run's
-                                               `schedule_task.policy_config`). An empty list does nothing.
+        paths (Union[str, os.PathLike, list]): A policy config file, or a list of them in priority order (one task's
+                                               list, e.g. `schedule_task.opfu_policy_config`). An empty list does nothing.
         output_dir (Union[str, os.PathLike]): The run's output directory; the copies go to its `policy/` subdirectory.
+        prefix (str, optional): Prefix of the copied file names, keeping each task's copies apart (e.g. ``'opfu_'``).
+                                Defaults to ''.
+        visit_type (Optional[str], optional): The task the list is for, checked as `load_policy_config` does.
+                                              Defaults to None.
 
     Returns:
         Optional[list]: Paths of the snapshot config files in priority order, as `output_dir/policy/<name>` (relative
@@ -592,7 +681,7 @@ def snapshot_policy_config(paths: Union[str, os.PathLike, list],
     paths = _config_paths(paths)
     if not paths:
         return None
-    load_policy_config(paths)   # Validation only: fail on a broken original before anything is copied
+    load_policy_config(paths, visit_type)   # Validation only: fail on a broken original before anything is copied
 
     snapshot_dir = os.path.join(os.fspath(output_dir), 'policy')
     abs_snapshot_dir = os.path.abspath(snapshot_dir)
@@ -608,7 +697,7 @@ def snapshot_policy_config(paths: Union[str, os.PathLike, list],
             snapshot_paths.append(os.path.join(snapshot_dir, os.path.basename(path)))
             continue
 
-        name = _unique_name(f"{i:02d}_{os.path.basename(path)}", taken)
+        name = _unique_name(f"{prefix}{i:02d}_{os.path.basename(path)}", taken)
         with open(path) as f:
             data = yaml.safe_load(f)
 
@@ -616,7 +705,7 @@ def snapshot_policy_config(paths: Union[str, os.PathLike, list],
         rewritten = False
         for key, asset_path in _config_assets(data, os.path.dirname(path), path).items():
             if asset_path not in copied_code:
-                copied_code[asset_path] = _unique_name(f"{i:02d}_{os.path.basename(asset_path)}", taken)
+                copied_code[asset_path] = _unique_name(f"{prefix}{i:02d}_{os.path.basename(asset_path)}", taken)
                 shutil.copyfile(asset_path, os.path.join(snapshot_dir, copied_code[asset_path]))
             data['assets'][key] = copied_code[asset_path]
             rewritten = True
@@ -626,7 +715,7 @@ def snapshot_policy_config(paths: Union[str, os.PathLike, list],
                 continue
             code_path, class_name = _resolve_file_source(source[len(POLICY_FILE_PREFIX):], os.path.dirname(path))
             if code_path not in copied_code:
-                copied_code[code_path] = _unique_name(f"{i:02d}_{os.path.basename(code_path)}", taken)
+                copied_code[code_path] = _unique_name(f"{prefix}{i:02d}_{os.path.basename(code_path)}", taken)
                 shutil.copyfile(code_path, os.path.join(snapshot_dir, copied_code[code_path]))
             entry['source'] = f"{POLICY_FILE_PREFIX}{copied_code[code_path]}:{class_name}"
             rewritten = True
@@ -640,37 +729,42 @@ def snapshot_policy_config(paths: Union[str, os.PathLike, list],
             shutil.copyfile(path, target)
         snapshot_paths.append(target)
 
-    load_policy_config(snapshot_paths)  # Validation only: the snapshot must load on its own
+    load_policy_config(snapshot_paths, visit_type)  # Validation only: the snapshot must load on its own
     return snapshot_paths
 
 
 
-def pin_policy_config(schedule_task: Any, output_dir: Union[str, os.PathLike]) -> Optional[list]:
+def pin_policy_config(schedule_task: Any, output_dir: Union[str, os.PathLike], visit_types: Optional[list] = None) -> dict:
     """
-    Snapshot a run's policy config into its output directory (see `snapshot_policy_config`) and point the config at
-    the snapshot, so the saved ``args.yaml`` re-runs exactly these policies and the run's workers load them too.
+    Snapshot each task's policy configs into the run's output directory (see `snapshot_policy_config`; the copies are
+    named ``opfv_*`` / ``opfu_*`` after their key) and point the config at the snapshot, so the saved ``args.yaml``
+    re-runs exactly these policies and the run's workers load them too.
 
-    ``schedule_task.policy_config`` is replaced by the snapshot paths, and the paths it had are kept under
-    ``schedule_task.policy_config_original`` (left untouched if already set, e.g. when re-running a saved
-    ``args.yaml``). Call it before saving ``args.yaml``.
+    Each listed key (`POLICY_CONFIG_TASK_KEYS`) is replaced by its snapshot paths, and the paths it had are kept under
+    ``<key>_original`` (left untouched if already set, e.g. when re-running a saved ``args.yaml``). Call it before
+    saving ``args.yaml``.
 
     Args:
         schedule_task (Any): The ``schedule_task`` section of the simulation config (a mutable mapping, e.g. an
                              `sconf` config node).
         output_dir (Union[str, os.PathLike]): The run's output directory.
+        visit_types (Optional[list], optional): The visit types whose tasks run (``'first_visit'``,
+                                                ``'follow_up_visit'``); None pins every listed key. Defaults to None.
 
     Returns:
-        Optional[list]: The snapshot paths now in ``schedule_task.policy_config``, or None when no policy config is given
-                        (the config is then left unchanged).
+        dict: ``{key: snapshot paths}`` of the keys pinned (a task without configs keeps `default_policies()`).
     """
-    original = schedule_task.get('policy_config')
-    if not original:    # no policy config: the run uses `default_policies()`, nothing to snapshot
-        return None
-    snapshot = snapshot_policy_config(original, output_dir)
-    if snapshot is None:
-        return None
-    if schedule_task.get('policy_config_original') is None:
-        originals = [original] if isinstance(original, (str, os.PathLike)) else list(original)
-        schedule_task.policy_config_original = [os.fspath(p) for p in originals]
-    schedule_task.policy_config = snapshot
-    return snapshot
+    pinned = {}
+    for visit_type, original in task_policy_configs(schedule_task).items():
+        key = POLICY_CONFIG_TASK_KEYS[visit_type]
+        if not original or (visit_types is not None and visit_type not in visit_types):
+            continue
+        snapshot = snapshot_policy_config(original, output_dir, prefix=f"{key.split('_')[0]}_", visit_type=visit_type)
+        if snapshot is None:
+            continue
+        if schedule_task.get(f'{key}_original') is None:
+            originals = [original] if isinstance(original, (str, os.PathLike)) else list(original)
+            schedule_task[f'{key}_original'] = [os.fspath(p) for p in originals]
+        schedule_task[key] = snapshot
+        pinned[key] = snapshot
+    return pinned

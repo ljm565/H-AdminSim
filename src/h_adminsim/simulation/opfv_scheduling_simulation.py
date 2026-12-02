@@ -2,6 +2,7 @@ import re
 import json
 import random
 from copy import deepcopy
+from datetime import datetime
 from patientsim import PatientAgent
 from decimal import Decimal, getcontext
 from langchain.agents import AgentExecutor
@@ -18,13 +19,19 @@ from h_adminsim.registry.phrases import OPFV_PREFERENCE_PHRASE_STAFF, OPFV_PREFE
 from h_adminsim.tools.callback import TokenUsageCallback
 from h_adminsim.tools.sanity_checker import SanityChecker
 from h_adminsim.tools.scheduling_rule import SchedulingRule, scheduling_tool_calling
+from h_adminsim.policy.stack import PolicyStack
+from h_adminsim.policy.context import FirstVisitReviewContext
+from h_adminsim.policy.builder import default_policies
 from h_adminsim.simulation.op_scheduling_simulation import OPSchedulingSimulation, TurnLimitReached
-from h_adminsim.utils import log, colorstr
+from h_adminsim.utils import log, colorstr, Information
 from h_adminsim.utils.common_utils import (
     iso_to_date,
     iso_to_hour,
     get_iso_time,
+    hours_between,
+    hour_to_hhmmss,
     run_with_retry,
+    str_to_datetime,
     compare_iso_time,
     preprocess_dialog,
     preprocess_utterance,
@@ -43,6 +50,16 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
     REJECTION_PROMPT = 'first_visit_scheduling/opfv_schedule_patient_rejected_system.txt'
     NOT_FOUND_MESSAGE = "Sorry, we couldn't find a matching appointment. Could you please check your appointment details again?"
 
+    # Preferences a `first_visit_review` can move toward the department's earliest appointment (`asap`)
+    REVIEWED_PREFERENCES = ('doctor', 'date')
+
+    # Lead-in for the closing confirmation of a negotiation
+    NEGOTIATION_CLOSING_LEAD = {
+        'accepted': "Great — I'll book the earlier appointment for you, then.",
+        'forced': "Since being seen sooner matters for your care, I'll go ahead and book the earlier appointment.",
+        'kept': "Of course — I'll book it the way you asked, then.",
+    }
+
     def __init__(self,
                  patient_agent: PatientAgent,
                  admin_staff_mas: "HospitalMAS",
@@ -54,7 +71,9 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
                  preference_rejection_prob_decay: float = 0.5,
                  fhir_integration: bool = False,
                  schedule_rejection_prompt_path: Optional[str] = None,
-                 sanity_checker: Optional[SanityChecker] = None):
+                 sanity_checker: Optional[SanityChecker] = None,
+                 policies: Optional[PolicyStack] = None,
+                 patient_record: Optional[dict] = None):
         """
         Set up the first-visit scheduling simulation.
 
@@ -70,6 +89,9 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
             fhir_integration (bool, optional): Whether to use the FHIR server. Defaults to False.
             schedule_rejection_prompt_path (Optional[str], optional): Custom rejection system prompt file. Defaults to None.
             sanity_checker (Optional[SanityChecker], optional): Checker grading predicted schedules; None skips grading. Defaults to None.
+            policies (Optional[PolicyStack], optional): The run's scheduling policies (their `first_visit_review` hooks
+                                                        apply here); None uses `default_policies()`. Defaults to None.
+            patient_record (Optional[dict], optional): The patient's agent-data record, exposed to policies as `ctx.patient`. Defaults to None.
         """
         super().__init__(patient_agent, admin_staff_mas)
 
@@ -88,6 +110,10 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
         self._init_prompt(schedule_rejection_prompt_path)
         self.sanity_checker = sanity_checker
         self.rules = SchedulingRule(metadata, department_data, self.environment, self.fhir_integration)
+        self.policies = policies if policies is not None else default_policies()
+        self.patient_record = patient_record if patient_record is not None else {}
+        self._negotiation_agent = None   # persuasion agent of the current review, built on its first pitch
+        self._last_decision = None       # latest `first_visit_review` decision; its prompt drives the persuasion agent
 
 
     def _rejection_prompt_fields(self,
@@ -115,6 +141,8 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
             'preference_desc': preference_desc,
             'preferred_doctor': patient_condition['preferred_doctor'],
             'rejected_preference': rejected_preference_desc,
+            'occupation': patient_condition['occupation'],
+            'distance': patient_condition['distance'],
         }
 
 
@@ -630,6 +658,152 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
         return prediction
     
 
+    def _appointment(self, proposal: dict) -> dict:
+        """
+        One appointment of a ``{'schedule': {doctor: {date, start, end}}}`` proposal, as review contexts show it.
+
+        Args:
+            proposal (dict): A staff proposal (or an `asap` counterfactual) in the post-processed format.
+
+        Returns:
+            dict: ``{'doctor', 'date', 'start', 'end', 'starts_at'}`` (``starts_at`` as ISO time).
+        """
+        doctor = next(iter(proposal['schedule']))
+        slot = proposal['schedule'][doctor]
+        return {'doctor': doctor, 'date': slot['date'], 'start': slot['start'], 'end': slot['end'],
+                'starts_at': get_iso_time(slot['start'], slot['date'], utc_offset=self.environment._utc_offset)}
+
+
+    @staticmethod
+    def _summarize_appointment(appointment: dict) -> str:
+        """
+        One appointment in words for the negotiation prompt, e.g. ``Dr. Lee, Friday 2025-04-18 at 14:00``.
+
+        Args:
+            appointment (dict): An appointment of `_appointment`.
+
+        Returns:
+            str: The summary.
+        """
+        weekday = datetime.strptime(appointment['date'], '%Y-%m-%d').strftime('%A')
+        return f"{appointment['doctor']}, {weekday} {appointment['date']} at {hour_to_hhmmss(appointment['start'])[:5]}"
+
+
+    def _earliest_appointment(self, filtered_doctor_information: dict, preferred_doctor: str) -> Optional[dict]:
+        """
+        The department's earliest open appointment from now (`asap`), on a tie the patient's own doctor's.
+
+        Args:
+            filtered_doctor_information (dict): The department's doctors and their schedules.
+            preferred_doctor (str): The doctor of the patient's proposal.
+
+        Returns:
+            Optional[dict]: The appointment as a post-processed proposal, or None when the department has no opening.
+        """
+        candidates = [c.split(';;;') for c in self.rules.get_all(filtered_doctor_information)]
+        if not candidates:
+            return None
+        doctor, start = min(candidates, key=lambda c: (str_to_datetime(c[1]), c[0] != preferred_doctor, c[0]))
+        return OPFVSchedulingSimulation.postprocessing('tool_calling', {'doctor': [doctor], 'schedule': [start]}, filtered_doctor_information)
+
+
+    def _init_review_record(self, preference: Optional[str]) -> dict:
+        """
+        The first-visit review record of a patient not reviewed (yet), in the shape `_first_visit_review` fills.
+
+        Args:
+            preference (Optional[str]): The patient's preference.
+
+        Returns:
+            dict: The record, stored as the booking's ``negotiation_metrics``.
+        """
+        return {
+            'preference': preference,
+            **{m: None for m in ('advance_hours', 'advance_days', 'same_slot', 'doctor_change', 'before_valid_from')},
+            '_P': None,
+            '_T': None,
+            'negotiation_action': None,
+            'do_negotiate': False,
+            'decided_by': None,              # id of the policy that made `negotiation_action`
+            'negotiation_outcome': 'none',   # 'accepted' | 'forced' | 'kept' | 'auto' | 'none' (booked _T on accepted/forced/auto)
+            'negotiation_rounds': 0,         # number of staff persuasion pitches
+        }
+
+
+    def _first_visit_review(self,
+                            proposal: dict,
+                            gt_patient_condition: dict,
+                            filtered_doctor_information: dict) -> tuple[dict, Optional[dict]]:
+        """
+        Compare the staff's proposal for a doctor or date preference (P) with the department's earliest appointment (T)
+        and ask the `first_visit_review` policies what to do (``keep`` with nobody deciding when none is set).
+
+        Args:
+            proposal (dict): The staff's proposal for the patient's preference.
+            gt_patient_condition (dict): The patient's condition (``preference``, ``valid_from``).
+            filtered_doctor_information (dict): The department's doctors and their schedules.
+
+        Returns:
+            tuple[dict, Optional[dict]]: The review record (see `_init_review_record`) and T as a proposal (None, and
+                                         the record left unreviewed, when the department has no opening).
+        """
+        preference = gt_patient_condition['preference']
+        record = self._init_review_record(preference)
+        asap = self._earliest_appointment(filtered_doctor_information, next(iter(proposal['schedule'])))
+        if asap is None:
+            return record, None
+
+        P, T = self._appointment(proposal), self._appointment(asap)
+        advance_hours = round(hours_between(P['starts_at'], T['starts_at']), 4)
+        valid_from = gt_patient_condition.get('valid_from')
+        metrics = {
+            'advance_hours': advance_hours,
+            'advance_days': round(advance_hours / 24, 4),
+            'same_slot': (T['doctor'], T['date'], T['start']) == (P['doctor'], P['date'], P['start']),
+            'doctor_change': preference == 'doctor' and T['doctor'] != gt_patient_condition.get('preferred_doctor'),
+            'before_valid_from': preference == 'date' and bool(valid_from) and compare_iso_time(valid_from, T['date']),
+        }
+        context = FirstVisitReviewContext(
+            preference=preference,
+            metrics=metrics,
+            patient=self.patient_record,
+            schedules={'preferred': P, 'hospital': T},
+        )
+        decision = self.policies.first_visit_review(context)
+        self._last_decision, self._negotiation_agent = decision, None
+        record.update({
+            **metrics, '_P': P, '_T': T, **decision.record,
+            'negotiation_action': decision.action, 'do_negotiate': decision.do_negotiate, 'decided_by': decision.decided_by,
+        })
+        return record, asap
+
+
+    def _init_negotiation_agent(self, gt_patient_condition: dict, review: dict) -> "SchedulingAdminStaffAgent":
+        """
+        The persuasion agent of the current review, built on its first pitch with the decision's prompt.
+
+        Args:
+            gt_patient_condition (dict): The patient's condition (``preference``, ``valid_from``).
+            review (dict): The review record of `_first_visit_review`.
+
+        Returns:
+            SchedulingAdminStaffAgent: The agent.
+        """
+        if self._negotiation_agent is None:
+            preference = gt_patient_condition['preference']
+            explanation = OPFV_PREFERENCE_PHRASE_STAFF[preference] if preference != 'date' \
+                else OPFV_PREFERENCE_PHRASE_STAFF[preference].format(date=gt_patient_condition.get('valid_from'))
+            self._negotiation_agent = self._build_negotiation_agent(self._last_decision.prompt_path, {
+                'patient_preference': preference,
+                'patient_preference_explanation': explanation,
+                'dialogue_history': preprocess_dialog(self.dialog_history['scheduling'][:-1]),
+                **{k: v for k, v in review.items() if not k.startswith('_')},
+                '_P_summary': self._summarize_appointment(review['_P']),
+                '_T_summary': self._summarize_appointment(review['_T']),
+            })
+        return self._negotiation_agent
+
+
     def scheduling_simulate(self,
                             gt_data: list[dict],
                             staff_known_data: dict,
@@ -720,17 +894,54 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
 
         # Iterate over multiple preferences if exists
         preference_reject_prob = 0.0 if len(gt_data) <= 1 else self.preference_rejection_prob
+        booked_preference = gt_data[0]['preference']
         try:
             for i, gt_patient_condition in enumerate(gt_data):
                 # For the rejection scenario
                 if i != 0:
                     self._update_patient_system_prompt(
                         patient_condition=gt_patient_condition,
-                        rejected_preference=gt_data[i-1]['preference']
+                        rejected_preference=booked_preference
                     )
 
+                # A doctor or date proposal is reviewed once per preference against the earliest appointment (`asap`)
+                review = self._init_review_record(gt_patient_condition['preference'])
+                reviewed, negotiating_active, negotiation_round = False, False, 0
+                negotiation_outcome = 'none'   # 'accepted' | 'forced' | 'kept' | 'auto' | 'none'
                 tries = 0
                 while 1:
+                    # Active negotiation: the patient answers the last pitch, then the staff pitches again or closes
+                    if negotiating_active:
+                        neg_prompt = self._wrap_negotiation_turn(
+                            self.PATIENT_NEGOTIATION_TURN,
+                            negotiation_round,
+                            self.dialog_history['scheduling'][-1]['content'],
+                        )
+                        self._patient_turn('scheduling', gt_patient_condition['preference'], prompt=neg_prompt, **merged_patient_kwargs)
+                        patient_token_stats = self.patient_agent.client.token_usages
+                        pitch = self._pitch(self._init_negotiation_agent(gt_patient_condition, review), 'scheduling', negotiation_round + 1)
+                        negotiation_round += 1   # this pitch is a round
+
+                        closed = '#KEEP_PREFERENCE' in pitch.response or '#FORCE_ACCEPT' in pitch.response or '#ACCEPT' in pitch.response
+                        if closed:
+                            # The staff gave up ('kept'), or the patient conceded ('accepted') / the staff imposed it ('forced')
+                            negotiation_outcome = 'kept' if '#KEEP_PREFERENCE' in pitch.response \
+                                else 'forced' if '#FORCE_ACCEPT' in pitch.response else 'accepted'
+                            pred_schedule = prediction['result'] if negotiation_outcome == 'kept' else asap_schedule
+                            # A statement of what is booked (the proposal templates ask a question, which reads oddly here)
+                            pitch.response = f"{self.NEGOTIATION_CLOSING_LEAD[negotiation_outcome]} " \
+                                             f"That's {self._summarize_appointment(self._appointment(pred_schedule))}."
+
+                            self._record_staff_turn('scheduling', pitch)
+                            break
+
+                        # Still resisting: record the pitch and let the patient respond next round
+                        self._record_staff_turn('scheduling', pitch)
+                        tries += 1
+                        if tries > max_inferences:
+                            raise TurnLimitReached
+                        continue
+
                     # Obtain response from patient
                     patient_response = self._patient_turn(
                         'scheduling',
@@ -741,21 +952,54 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
 
                     # Scheduling from staff
                     output, prediction = self._staff_turn(patient_response, staff_turn)
-                    self._record_staff_turn('scheduling', output)
 
                     # Token accounting
                     staff_token_stats = self._accumulate_staff_tokens(
                         prediction, staff_token_stats, staff_token_callback
                     )
 
-                    # A schedule proposal ends this negotiation turn; a clarification keeps it going.
+                    # A schedule proposal ends this turn; a clarification keeps it going.
                     if prediction['type'] == 'tool':
                         pred_schedule = prediction['result']
+
+                        # Review a doctor or date proposal: book it, book `asap` instead, or start persuading
+                        if not reviewed and gt_patient_condition['preference'] in self.REVIEWED_PREFERENCES \
+                                and isinstance(pred_schedule, dict) and pred_schedule.get('schedule'):
+                            reviewed = True
+                            review, asap_schedule = self._first_visit_review(
+                                pred_schedule, gt_patient_condition, filtered_doctor_information,
+                            )
+                            if review['negotiation_action'] == 'negotiate':
+                                negotiating_active = True
+                                pitch = self._pitch(self._init_negotiation_agent(gt_patient_condition, review), 'scheduling', negotiation_round + 1)
+                                self._record_staff_turn('scheduling', pitch)
+                                negotiation_round += 1
+                                tries += 1
+                                if tries > max_inferences:
+                                    raise TurnLimitReached
+                                continue
+                            if review['negotiation_action'] == 'auto':
+                                negotiation_outcome, pred_schedule = 'auto', asap_schedule
+                                reply = self._render_staff_reply({'type': 'tool', 'result': pred_schedule}, 'scheduling', natural_express)
+                                self._record_staff_turn('scheduling', Information(response=reply, agent=self._chief_agent_name))
+                                break
+
+                        self._record_staff_turn('scheduling', output)
                         break
 
+                    self._record_staff_turn('scheduling', output)
                     tries += 1
                     if tries > max_inferences:
                         raise TurnLimitReached
+
+                # Record the negotiation outcome on the review (persisted with the booking)
+                review['negotiation_outcome'], review['negotiation_rounds'] = negotiation_outcome, negotiation_round
+                booked_asap = negotiation_outcome in ('accepted', 'forced', 'auto')
+                moved = booked_asap and not review['same_slot']     # the patient gave up their preference for `asap`
+                booked_preference = 'asap' if moved else gt_patient_condition['preference']
+                if reviewed:
+                    log(colorstr('cyan', f"[first_visit_review] action={review['negotiation_action']} outcome={negotiation_outcome} "
+                                         f"rounds={negotiation_round} advance_days={review['advance_days']}"))
 
                 # Sanity check
                 ## No GT case
@@ -763,9 +1007,10 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
                     status, status_code = True, STATUS_CODES['correct']
                 ## GT existing case
                 else:
+                    # A patient moved to the earliest appointment is graded against `asap`, not their own preference
                     status, status_code = self.sanity_checker.schedule_check(
                         prediction=pred_schedule,
-                        gt_patient_condition=gt_patient_condition,
+                        gt_patient_condition={**gt_patient_condition, 'preference': 'asap'} if booked_asap else gt_patient_condition,
                         doctor_information=doctor_information,
                         environment=self.environment
                     )
@@ -787,6 +1032,7 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
                         'scheduling',
                         gt_data[i]['preference'],
                         natural_express=natural_express,
+                        closing=self.NEGOTIATION_CLOSINGS[negotiation_outcome],
                         **merged_patient_kwargs,
                     )
                     patient_token_stats = self.patient_agent.client.token_usages
@@ -828,10 +1074,11 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
                     'date': schedule['date'],
                     'schedule': [schedule['start'], schedule['end']],
                     'patient_intention': staff_known_data['patient_intention'],
-                    'preference': gt_data[i].get('preference'),
+                    'preference': booked_preference,     # 'asap' once moved to the earliest appointment
                     'preferred_doctor': gt_data[i].get('preferred_doctor'),
                     'valid_from': gt_data[i].get('valid_from'),
                     'test': None,
+                    'negotiation_metrics': review,
                     'last_updated_time': self.environment.current_time
                 }
                 result_dict['pred'] = [final_schedule]

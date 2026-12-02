@@ -1,6 +1,6 @@
 # Device (urgent capacity) protection policy: airline-style booking limit that holds back a share of each
 # test's capacity for `urgent` patients. Independent of negotiation: list it alone (the staff never
-# negotiates) or together with tau.yaml under `schedule_task.policy_config`.
+# negotiates) or together with tau.yaml under `schedule_task.opfu_policy_config`.
 api_version: 1
 policies:
   - id: protection

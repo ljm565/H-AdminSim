@@ -34,8 +34,8 @@ def bundled_prompt(name: str) -> str:
 
     Args:
         name (str): The prompt's path under ``h_adminsim/assets/prompts`` (e.g.
-                    ``negotiation/staff_negotiation_policy_common_system.txt``), or just its file name (e.g.
-                    ``staff_negotiation_policy_common_system.txt``), looked up in the prompt folders, whose file names
+                    ``negotiation/staff_fu_negotiation_policy_common_system.txt``), or just its file name (e.g.
+                    ``staff_fu_negotiation_policy_common_system.txt``), looked up in the prompt folders, whose file names
                     are unique.
 
     Returns:

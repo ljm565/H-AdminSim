@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 import yaml
 
 from h_adminsim.registry.errors import PolicyError
+from h_adminsim.registry.policy import POLICY_RENAMED_HOOKS
 from h_adminsim.utils import log, colorstr
 from h_adminsim.utils.common_utils import decode_non_finite
 from h_adminsim.utils.filesys_utils import get_files, json_load, json_save_fast
@@ -95,8 +96,12 @@ class RunData:
 
     @property
     def policies(self) -> list:
-        """The run's policies (``_metadata.policies``)."""
-        return list(self.metadata.get('policies') or [])
+        """
+        The run's policies (``_metadata.policies``); the hooks of runs made before the first-visit hooks existed
+        (``restrict`` / ``review``) are given their current names.
+        """
+        return [{**p, 'hooks': [POLICY_RENAMED_HOOKS.get(h, h) for h in p.get('hooks') or []]}
+                for p in self.metadata.get('policies') or []]
 
 
     @property
@@ -241,8 +246,8 @@ class Evaluation:
     Base class of a user-defined evaluation: turns one finished run (`RunData`) into a JSON-serializable dict.
 
     Evaluations read what the simulation recorded: each booking's ``negotiation_metrics`` (including user metrics and
-    whatever a `review` policy put in its decision's ``record``), its ``restrictions`` per `restrict` policy, its booked
-    tests, and the run metadata. Like a policy, an evaluation is a dataclass whose fields are its configuration.
+    whatever a `follow_up_review` policy put in its decision's ``record``), its ``restrictions`` per
+    `follow_up_restrict` policy, its booked tests, and the run metadata. Like a policy, an evaluation is a dataclass whose fields are its configuration.
 
     Result format: a flat dict whose values are shown side by side for the compared runs, by their kind
     (`evaluation_value_kind`):
@@ -333,9 +338,9 @@ def run_evaluations(run_dirs: list,
     Returns:
         dict: ``{run directory: {evaluation id: result}}``.
     """
-    from h_adminsim.policy.builder import load_policy_config
+    from h_adminsim.policy.builder import load_evaluations
 
-    shared = load_policy_config(configs).evaluations if configs is not None else None
+    shared = load_evaluations(configs) if configs is not None else None
     report = {}
     for run_dir in run_dirs:
         run = RunData.load(run_dir, agent_data=agent_data)
@@ -343,7 +348,7 @@ def run_evaluations(run_dirs: list,
             evaluations = shared
         else:
             snapshot = _run_snapshot_paths(run_dir)
-            evaluations = load_policy_config(snapshot).evaluations if snapshot else []
+            evaluations = load_evaluations(snapshot) if snapshot else []
         if not evaluations:
             raise PolicyError(colorstr("red", f"{run_dir}: no evaluation to run; list `evaluations` in the run's policy "
                                               f"config, or pass evaluation config files."))

@@ -15,7 +15,7 @@ from h_adminsim.tools.callback import TokenUsageCallback
 from h_adminsim.tools.sanity_checker import SanityChecker
 from h_adminsim.simulation.op_simulation import OPSimulation
 from h_adminsim.tools.scheduling_rule import scheduling_tool_calling
-from h_adminsim.utils import log, colorstr
+from h_adminsim.utils import log, colorstr, Information
 from h_adminsim.utils.prompt_utils import load_prompt
 from h_adminsim.utils.common_utils import (
     staff_role,
@@ -26,7 +26,6 @@ from h_adminsim.utils.common_utils import (
 )
 
 if TYPE_CHECKING:
-    from h_adminsim.utils import Information
     from h_adminsim.tools.scheduling_rule import SchedulingRule
     from h_adminsim.environment.hospital import HospitalEnvironment
     from h_adminsim.agent.scheduling_admin_staff import SchedulingAdminStaffAgent
@@ -70,6 +69,29 @@ class OPSchedulingSimulation(OPSimulation, ABC):
         'imposed': 'unsatisfied_end_phrase',
     }
 
+    # Per-round wrappers that hand each negotiation agent the current round + the other party's last line
+    STAFF_NEGOTIATION_TURN = (
+        "[Negotiation round {round}. If your closing rules say this is where you stop negotiating, close the "
+        "conversation now and end your message with the exact control tag those rules name for that close.]\n\n"
+        'This is the patient\'s response: "{utterance}"\n\n'
+        "Reply now, staying strictly within all of your negotiation rules above."
+    )
+    PATIENT_NEGOTIATION_TURN = (
+        "[Negotiation round {round}: the staff keeps pressing you to change your schedule.]\n\n"
+        'This is the staff\'s response: "{utterance}"\n\n'
+        "Reply now, staying strictly within your negotiation behavior and persona above."
+    )
+
+    # Negotiation outcome -> the patient's closing persona.
+    # `auto` concedes nothing and `kept` books the patient's own preference after the staff gave up, so both close satisfied.
+    NEGOTIATION_CLOSINGS = {
+        'none': 'satisfied',
+        'auto': 'satisfied',
+        'kept': 'satisfied',
+        'accepted': 'conceded',
+        'forced': 'imposed',
+    }
+
     # --- Instance state the subclass `__init__` is expected to set ---------
     _chief_agent_name: str
     environment: "HospitalEnvironment"
@@ -109,6 +131,68 @@ class OPSchedulingSimulation(OPSimulation, ABC):
         Returns:
             str: The staff utterance to show the patient.
         """
+
+
+    @staticmethod
+    def _wrap_negotiation_turn(template: str, negotiation_round: int, utterance: str) -> str:
+        """
+        Fill a per-round negotiation wrapper (`STAFF_NEGOTIATION_TURN` / `PATIENT_NEGOTIATION_TURN`).
+
+        Uses `str.replace`, so braces in `utterance` are safe; `{round}` is substituted first.
+
+        Args:
+            template (str): Wrapper with `{round}` and `{utterance}` placeholders.
+            negotiation_round (int): 1-based negotiation round.
+            utterance (str): The utterance to wrap.
+
+        Returns:
+            str: The filled wrapper.
+        """
+        return template.replace('{round}', str(negotiation_round)).replace('{utterance}', utterance)
+
+
+    def _build_negotiation_agent(self, prompt_path: str, prompt_kwargs: dict) -> "SchedulingAdminStaffAgent":
+        """
+        A standalone persuasion agent: the staff's model with its own client (separate token usage), no MAS routing or
+        tools, and the negotiation prompt of the review decision.
+
+        Args:
+            prompt_path (str): The staff negotiation system prompt.
+            prompt_kwargs (dict): Values for the prompt's placeholders.
+
+        Returns:
+            SchedulingAdminStaffAgent: The agent.
+        """
+        from h_adminsim.agent.scheduling_admin_staff import SchedulingAdminStaffAgent
+        staff = self.scheduling_agent
+        is_managed = ('gpt' in staff.model.lower()) or ('gemini' in staff.model.lower())
+        return SchedulingAdminStaffAgent(
+            target_task=self._chief_agent_name,
+            model=staff.model,
+            use_vllm=not is_managed,
+            vllm_endpoint=getattr(staff.client, 'vllm_endpoint', None),
+            system_prompt_path=prompt_path,
+            log_verbose=False,
+            temperature=0 if not 'gpt-5' in staff.model.lower() else 1,
+            prompt_kwargs={'system_prompt': prompt_kwargs},
+        )
+
+
+    def _pitch(self, agent: "SchedulingAdminStaffAgent", key: str, negotiation_round: int) -> Information:
+        """
+        One negotiation round: the persuasion agent responds to the patient's latest utterance, ending its message with
+        a closing tag once the negotiation is over.
+
+        Args:
+            agent (SchedulingAdminStaffAgent): The persuasion agent (`_build_negotiation_agent`).
+            key (str): Dialogue-history key of the running simulation.
+            negotiation_round (int): 1-based index of the round about to be produced.
+
+        Returns:
+            Information: The staff utterance for this round.
+        """
+        user_prompt = self._wrap_negotiation_turn(self.STAFF_NEGOTIATION_TURN, negotiation_round, self.dialog_history[key][-1]['content'])
+        return Information(response=agent(user_prompt=user_prompt, using_multi_turn=True, verbose=False), agent=agent.target_task)
 
 
     def canceling(self,

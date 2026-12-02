@@ -12,8 +12,9 @@ class Metric:
 
     A metric turns the facts of one negotiation (the proposed and the ``throughput_max`` schedules, the built-in
     metrics and the patient record, i.e. a `ReviewContext`) into one value. Metrics are computed after the built-in
-    metrics and before the `review` policies are asked, so every `review` policy sees them in ``ctx.metrics[<id>]``,
-    and their values are stored in the booking's ``negotiation_metrics`` record for evaluation.
+    metrics and before the `follow_up_review` policies are asked, so every `follow_up_review` policy sees them in
+    ``ctx.metrics[<id>]``, and their values are stored in the booking's ``negotiation_metrics`` record for evaluation.
+    Metrics serve follow-up negotiations only.
 
     Like a policy, a metric is a dataclass whose fields are its configuration, declares the patient fields and metrics it
     reads in `requires`, and must be a pure function of the context (no state, no randomness).

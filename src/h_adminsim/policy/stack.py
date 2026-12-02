@@ -2,7 +2,7 @@ import os
 import math
 import hashlib
 from dataclasses import replace
-from typing import Any, Optional, Sequence, Iterable
+from typing import Any, Optional, Sequence, Iterable, Union
 
 from h_adminsim.utils import colorstr
 from h_adminsim.policy.base import Policy, Decision
@@ -10,17 +10,23 @@ from h_adminsim.registry.errors import PolicyError, PolicyCompositionError, Poli
 from h_adminsim.registry.policy import (
     POLICY_HOOKS,
     POLICY_ACTIONS,
+    POLICY_VISIT_HOOKS,
     POLICY_BUILTIN_METRIC_IDS,
     POLICY_METRIC_VALUE_TYPES,
     POLICY_METRIC_RESERVED_IDS,
     POLICY_SUPPORTED_OBJECTIVES,
     POLICY_RESERVED_RECORD_KEYS,
-    POLICY_REQUIRES_METRIC_PREFIX,   
+    POLICY_FIRST_VISIT_OBJECTIVES,
+    POLICY_FIRST_VISIT_METRIC_IDS,
+    POLICY_REQUIRES_METRIC_PREFIX,
     POLICY_REQUIRES_PATIENT_PREFIX,
 )
 from h_adminsim.policy.metric import Metric
 from h_adminsim.policy.evaluation import Evaluation
-from h_adminsim.policy.context import RestrictContext, ReviewContext, _declared
+from h_adminsim.policy.context import RestrictContext, ReviewContext, FirstVisitReviewContext, _declared
+
+# Objectives a review hook's decisions may book (the first one is the default of a decision without one)
+_REVIEW_OBJECTIVES = {'follow_up_review': POLICY_SUPPORTED_OBJECTIVES, 'first_visit_review': POLICY_FIRST_VISIT_OBJECTIVES}
 
 
 
@@ -64,13 +70,13 @@ class PolicyStack:
     The policies of one run, in priority order, and the only object the simulation talks to.
 
     Several policies may serve the same hook:
-        - ``review``: asked in priority order; the first policy that returns a `Decision` decides, and a policy returns
-          None to abstain (pass the patient on to the next one). If every policy abstains, the patient keeps their
-          preference.
-        - ``restrict``: every policy applies; the blocked pairs are combined (union), so order does not matter.
+        - ``follow_up_review`` / ``first_visit_review``: asked in priority order; the first policy that returns a
+          `Decision` decides, and a policy returns None to abstain (pass the patient on to the next one). If every
+          policy abstains, the patient keeps their preference.
+        - ``follow_up_restrict``: every policy applies; the blocked pairs are combined (union), so order does not matter.
 
-    User-defined metrics (`Metric`) are computed for each negotiation before the `review` policies are asked, and
-    every `review` policy sees them in ``ctx.metrics``.
+    User-defined metrics (`Metric`) are computed for each follow-up negotiation before the `follow_up_review` policies
+    are asked, and every `follow_up_review` policy sees them in ``ctx.metrics``.
 
     Outputs are validated here, so a misbehaving policy fails loudly at the call that produced the bad value rather
     than deep inside scheduling.
@@ -113,33 +119,52 @@ class PolicyStack:
             raise PolicyCompositionError(colorstr("red", f"Metric ids {reserved} are reserved names (built-in metrics or record "
                                                          f"fields); choose other ids."))
 
-        # Check that every required metric is computed: built-in, or a user metric (for a metric: one listed before it)
-        builtin = POLICY_BUILTIN_METRIC_IDS | {'preference'}
+        # Check that every required metric is computed for the hook that reads it: a follow-up review sees the built-in
+        # negotiation metrics and the user metrics (a metric: those listed before it), a first-visit review its own
         user = [m.id for m in self.metrics]
-        readers = [(p, set(user)) for p in self.policies] + [(m, set(user[:i])) for i, m in enumerate(self.metrics)]
+        readers = [(m, POLICY_BUILTIN_METRIC_IDS | set(user[:i])) for i, m in enumerate(self.metrics)]
+        for p in self.policies:
+            visible = set()
+            if p.implements('follow_up_review'):
+                visible |= POLICY_BUILTIN_METRIC_IDS | set(user)
+            if p.implements('first_visit_review'):
+                visible |= POLICY_FIRST_VISIT_METRIC_IDS
+            readers.append((p, visible))
         missing = []
         for obj, visible in readers:
-            for m in sorted(_declared(obj, POLICY_REQUIRES_METRIC_PREFIX) - builtin - visible):
-                why = 'must be listed before it under `metrics:`' if m in user else 'is neither built-in nor listed under `metrics:`'
+            for m in sorted(_declared(obj, POLICY_REQUIRES_METRIC_PREFIX) - visible - {'preference'}):
+                if isinstance(obj, Metric) and m in user:
+                    why = 'must be listed before it under `metrics:`'
+                elif m in POLICY_BUILTIN_METRIC_IDS | POLICY_FIRST_VISIT_METRIC_IDS | set(user):
+                    why = 'is not computed for the review hook(s) it implements'
+                else:
+                    why = 'is neither built-in nor listed under `metrics:`'
                 missing.append(f"  - `{obj.id}` requires `metric.{m}`, which {why}")
         if missing:
             lines = '\n'.join(missing)
             raise PolicyRequirementError(colorstr("red", f"Required metrics are not computed:\n{lines}\n"
-                                                         f"Built-in metrics: {sorted(POLICY_BUILTIN_METRIC_IDS)}."))
+                                                         f"Built-in metrics: follow-up {sorted(POLICY_BUILTIN_METRIC_IDS)} (and "
+                                                         f"the user metrics), first-visit {sorted(POLICY_FIRST_VISIT_METRIC_IDS)}."))
 
         self._by_hook = {hook: [p for p in self.policies if p.implements(hook)] for hook in POLICY_HOOKS}
 
 
     @property
-    def reviewers(self) -> list:
-        """Policies serving `review`, in priority order."""
-        return list(self._by_hook['review'])
+    def follow_up_reviewers(self) -> list:
+        """Policies serving `follow_up_review`, in priority order."""
+        return list(self._by_hook['follow_up_review'])
 
 
     @property
-    def restrictors(self) -> list:
-        """Policies serving `restrict`, in priority order."""
-        return list(self._by_hook['restrict'])
+    def follow_up_restrictors(self) -> list:
+        """Policies serving `follow_up_restrict`, in priority order."""
+        return list(self._by_hook['follow_up_restrict'])
+
+
+    @property
+    def first_visit_reviewers(self) -> list:
+        """Policies serving `first_visit_review`, in priority order."""
+        return list(self._by_hook['first_visit_review'])
     
 
     @property
@@ -150,8 +175,28 @@ class PolicyStack:
         Returns:
             dict: ``{field: [ids of the policies / metrics that require it]}``.
         """
+        return self.patient_fields()
+
+
+    def patient_fields(self, visit_type: Optional[str] = None) -> dict:
+        """
+        Patient fields declared in `requires` by the policies serving the hooks of one visit type (`POLICY_VISIT_HOOKS`;
+        the follow-up ones with the metrics), or by all of them.
+
+        Args:
+            visit_type (Optional[str], optional): ``'follow_up_visit'`` or ``'first_visit'``; None for every policy and
+                                                  metric. Defaults to None.
+
+        Returns:
+            dict: ``{field: [ids of the policies / metrics that require it]}``.
+        """
+        if visit_type is None:
+            readers = self.policies + self.metrics
+        else:
+            readers = [p for p in self.policies if any(p.implements(h) for h in POLICY_VISIT_HOOKS[visit_type])]
+            readers += self.metrics if visit_type == 'follow_up_visit' else []
         required = {}
-        for obj in self.policies + self.metrics:
+        for obj in readers:
             for f in sorted(_declared(obj, POLICY_REQUIRES_PATIENT_PREFIX)):
                 required.setdefault(f, []).append(obj.id)
         return required
@@ -170,9 +215,9 @@ class PolicyStack:
         return next((p for p in self.policies if p.name == name), None)
 
 
-    def restrict_by_policy(self, ctx: RestrictContext) -> dict:
+    def follow_up_restrict_by_policy(self, ctx: RestrictContext) -> dict:
         """
-        `(test_code, date)` pairs each `restrict` policy blocks for the patient.
+        `(test_code, date)` pairs each `follow_up_restrict` policy blocks for the patient.
 
         Args:
             ctx (RestrictContext): Snapshot of the hospital state for the patient about to be scheduled.
@@ -181,47 +226,79 @@ class PolicyStack:
             PolicyError: If a policy returns something other than `(test_code, date)` pairs.
 
         Returns:
-            dict: ``{policy id: frozenset of pairs}``, one entry per `restrict` policy in priority order.
+            dict: ``{policy id: frozenset of pairs}``, one entry per `follow_up_restrict` policy in priority order.
         """
         blocked = {}
-        for policy in self._by_hook['restrict']:
-            pairs = policy.restrict(ctx.for_policy(policy))
+        for policy in self._by_hook['follow_up_restrict']:
+            pairs = policy.follow_up_restrict(ctx.for_policy(policy))
             try:
                 blocked[policy.id] = frozenset((str(code), str(date)) for code, date in (pairs or ()))
             except (TypeError, ValueError) as e:
-                raise PolicyError(colorstr("red", f"Policy `{policy.id}`.restrict must return (test_code, date) pairs: {e}")) from e
+                raise PolicyError(colorstr("red", f"Policy `{policy.id}`.follow_up_restrict must return (test_code, date) pairs: {e}")) from e
         return blocked
 
 
-    def restrict(self, ctx: RestrictContext) -> frozenset:
+    def follow_up_restrict(self, ctx: RestrictContext) -> frozenset:
         """
-        `(test_code, date)` pairs the patient may not book: the union over every `restrict` policy.
+        `(test_code, date)` pairs the patient may not book: the union over every `follow_up_restrict` policy.
 
         Args:
             ctx (RestrictContext): Snapshot of the hospital state for the patient about to be scheduled.
 
         Returns:
-            frozenset: The blocked `(test_code, date)` pairs (empty without a `restrict` policy).
+            frozenset: The blocked `(test_code, date)` pairs (empty without a `follow_up_restrict` policy).
         """
-        return frozenset().union(*self.restrict_by_policy(ctx).values())
+        return frozenset().union(*self.follow_up_restrict_by_policy(ctx).values())
 
 
-    def review(self, ctx: ReviewContext) -> Decision:
+    def follow_up_review(self, ctx: ReviewContext) -> Decision:
         """
-        The decision of the first `review` policy (in priority order) that does not abstain, validated and stamped with
-        its id; ``'keep'`` with no `decided_by` when there is none or all abstain.
+        The decision of the first `follow_up_review` policy (in priority order) that does not abstain, validated and
+        stamped with its id; ``'keep'`` with no `decided_by` when there is none or all abstain.
 
         Args:
-            ctx (ReviewContext): Snapshot of the patient's proposed schedule and its negotiation metrics.
+            ctx (ReviewContext): Snapshot of the patient's proposed test schedule and its negotiation metrics.
 
         Returns:
             Decision: The decision, with `decided_by` set to the deciding policy's id.
         """
-        for policy in self._by_hook['review']:
-            decision = policy.review(ctx.for_policy(policy))
+        return self._review('follow_up_review', ctx, metric_ids={m.id for m in self.metrics})
+
+
+    def first_visit_review(self, ctx: FirstVisitReviewContext) -> Decision:
+        """
+        The decision of the first `first_visit_review` policy (in priority order) that does not abstain, validated and
+        stamped with its id; ``'keep'`` with no `decided_by` when there is none or all abstain.
+
+        Args:
+            ctx (FirstVisitReviewContext): Snapshot of the patient's proposed appointment against the earliest one.
+
+        Returns:
+            Decision: The decision, with `decided_by` set to the deciding policy's id.
+        """
+        return self._review('first_visit_review', ctx)
+
+
+    def _review(self, hook: str, ctx: Union[ReviewContext, FirstVisitReviewContext], metric_ids: Iterable[str] = frozenset()) -> Decision:
+        """
+        Ask the policies of a review hook in priority order until one decides.
+
+        Args:
+            hook (str): ``'follow_up_review'`` or ``'first_visit_review'``.
+            ctx (Union[ReviewContext, FirstVisitReviewContext]): The hook's context.
+            metric_ids (Iterable[str], optional): Ids of the user-defined metrics, which a record may not overwrite.
+                                                  Defaults to frozenset().
+
+        Returns:
+            Decision: The decision with `decided_by` and its objective set; ``'keep'`` when every policy abstains.
+        """
+        for policy in self._by_hook[hook]:
+            decision = getattr(policy, hook)(ctx.for_policy(policy))
             if decision is None:
                 continue
-            self._validate(decision, policy.id, metric_ids={m.id for m in self.metrics})
+            if isinstance(decision, Decision) and decision.action != 'keep' and decision.objective is None:
+                decision = replace(decision, objective=_REVIEW_OBJECTIVES[hook][0])
+            self._validate(decision, policy.id, hook, metric_ids=metric_ids)
             return replace(decision, decided_by=policy.id)
         return Decision.keep()
 
@@ -249,20 +326,20 @@ class PolicyStack:
 
     def metrics_params(self, preference: str) -> dict:
         """
-        `NegotiationMetrics` keyword arguments from the `review` policies. The metrics are computed once for all of
-        them, so two policies asking for different values of the same parameter cannot run together.
+        `NegotiationMetrics` keyword arguments from the `follow_up_review` policies. The metrics are computed once for
+        all of them, so two policies asking for different values of the same parameter cannot run together.
 
         Args:
             preference (str): The patient's scheduling preference (``'visit_min'``, ``'stay_min'``, ...).
 
         Raises:
-            PolicyCompositionError: If two `review` policies ask for different values of the same parameter.
+            PolicyCompositionError: If two `follow_up_review` policies ask for different values of the same parameter.
 
         Returns:
-            dict: The merged keyword arguments (empty without a `review` policy).
+            dict: The merged keyword arguments (empty without a `follow_up_review` policy).
         """
         merged, owner = {}, {}
-        for policy in self._by_hook['review']:
+        for policy in self._by_hook['follow_up_review']:
             for key, value in dict(policy.metrics_params(preference)).items():
                 if key in merged and merged[key] != value:
                     raise PolicyCompositionError(colorstr("red",
@@ -273,24 +350,26 @@ class PolicyStack:
         return merged
 
 
-    def check_patient_fields(self, available: Iterable[str], where: str = 'agent data') -> None:
+    def check_patient_fields(self, available: Iterable[str], where: str = 'agent data', visit_type: str = 'follow_up_visit') -> None:
         """
-        Check that the data provides every patient field the policies require, before any patient is simulated.
+        Check that the data provides every patient field the policies of one visit type require, before any patient is
+        simulated.
 
         Args:
-            available (Iterable[str]): Patient fields the data provides for every follow-up patient
+            available (Iterable[str]): Patient fields the data provides for every patient of that visit type
                                        (see `available_patient_fields`).
             where (str, optional): Label of the data (e.g. its path), for the error message. Defaults to 'agent data'.
+            visit_type (str, optional): ``'follow_up_visit'`` or ``'first_visit'``. Defaults to 'follow_up_visit'.
 
         Raises:
             PolicyRequirementError: If a required field is missing, listing each one with the policies that need it.
         """
         available = set(available)
-        missing = {f: ids for f, ids in self.required_patient_fields.items() if f not in available}
+        missing = {f: ids for f, ids in self.patient_fields(visit_type).items() if f not in available}
         if missing:
             lines = '\n'.join(f"  - `patient.{f}` (required by {', '.join(f'`{i}`' for i in ids)})" for f, ids in sorted(missing.items()))
             raise PolicyRequirementError(colorstr("red",
-                f"{where} does not provide the patient information the policies require:\n{lines}\n"
+                f"{where} does not provide the {visit_type.replace('_', '-')} patient information the policies require:\n{lines}\n"
                 f"Add the field(s) to the agent data (or regenerate it) before using these policies. "
                 f"Available patient fields: {sorted(available)}."))
 
@@ -345,13 +424,14 @@ class PolicyStack:
 
 
     @staticmethod
-    def _validate(decision: Decision, policy_id: str, metric_ids: Iterable[str] = frozenset()) -> None:
+    def _validate(decision: Decision, policy_id: str, hook: str, metric_ids: Iterable[str] = frozenset()) -> None:
         """
-        Check that a `review` decision is something the simulation can carry out.
+        Check that a review decision is something the simulation can carry out.
 
         Args:
-            decision (Decision): The decision a `review` policy returned (not None; None means abstain).
+            decision (Decision): The decision a review policy returned (not None; None means abstain).
             policy_id (str): Id of the policy that returned it, for error messages.
+            hook (str): The review hook (``'follow_up_review'`` or ``'first_visit_review'``), whose objectives apply.
             metric_ids (Iterable[str], optional): Ids of the user-defined metrics, which the record may not overwrite
                                                   either. Defaults to frozenset().
 
@@ -360,14 +440,14 @@ class PolicyStack:
                          cannot book, chooses ``'negotiate'`` without an existing prompt file, or its `record`
                          overwrites a field the simulation owns or a user-defined metric.
         """
-        where = f"Policy `{policy_id}`.review"
+        where = f"Policy `{policy_id}`.{hook}"
         if not isinstance(decision, Decision):
             raise PolicyError(colorstr("red", f"{where} must return a Decision (or None to abstain), got {type(decision).__name__}."))
         if decision.action not in POLICY_ACTIONS:
             raise PolicyError(colorstr("red", f"{where} returned unknown action `{decision.action}`; choose one of {list(POLICY_ACTIONS)}."))
-        if decision.action != 'keep' and decision.objective not in POLICY_SUPPORTED_OBJECTIVES:
+        if decision.action != 'keep' and decision.objective not in _REVIEW_OBJECTIVES[hook]:
             raise PolicyError(colorstr("red", f"{where} asked for objective `{decision.objective}`; the simulation can only "
-                                              f"book {list(POLICY_SUPPORTED_OBJECTIVES)}."))
+                                              f"book {list(_REVIEW_OBJECTIVES[hook])} there."))
         if decision.action == 'negotiate' and not (decision.prompt_path and os.path.isfile(decision.prompt_path)):
             raise PolicyError(colorstr("red", f"{where} chose 'negotiate' without an existing prompt file (got `{decision.prompt_path}`)."))
         clashes = sorted((POLICY_RESERVED_RECORD_KEYS | set(metric_ids)) & set(decision.record))

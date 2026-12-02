@@ -12,6 +12,8 @@ from h_adminsim.task.op_task import OutpatientTask
 from h_adminsim.agent.supervisor import SupervisorAgent
 from h_adminsim.simulation.opfv_intake_simulation import OPFVIntakeSimulation
 from h_adminsim.simulation.opfv_scheduling_simulation import OPFVSchedulingSimulation
+from h_adminsim.policy.stack import PolicyStack
+from h_adminsim.policy.builder import load_policy_config
 from h_adminsim.tools.sanity_checker import SanityChecker
 from h_adminsim.registry.phrases import OPFV_PREFERENCE_PHRASE_PATIENT
 from h_adminsim.registry.errors import STATUS_CODES, AgentSelectionError
@@ -27,6 +29,7 @@ from h_adminsim.utils.common_utils import (
     preprocess_dialog,
 )
 from h_adminsim.utils.mas_utils import init_task_models
+from h_adminsim.utils.policy_utils import first_visit_patient_records, available_patient_fields
 
 if TYPE_CHECKING:
     from h_adminsim.pipeline.h_mas import HospitalMAS
@@ -367,7 +370,9 @@ class OutpatientFirstScheduling(OutpatientTask):
                  scheduling_max_inference: int = 5,
                  scheduling_strategy: str = 'tool_calling',
                  max_retries: int = 8,
-                 patient_vllm_endpoint: Optional[str] = None):
+                 patient_vllm_endpoint: Optional[str] = None,
+                 policy_config: Optional[Union[str, list]] = None,
+                 policies: Optional[PolicyStack] = None):
         """
         Set up the first-visit scheduling task.
 
@@ -388,6 +393,14 @@ class OutpatientFirstScheduling(OutpatientTask):
             scheduling_strategy (str, optional): ``'reasoning'`` or ``'tool_calling'``. Defaults to 'tool_calling'.
             max_retries (int, optional): Retries of a failed LLM simulation. Defaults to 8.
             patient_vllm_endpoint (Optional[str], optional): vLLM endpoint of the patient model. Defaults to None.
+            policy_config (Optional[Union[str, list]], optional): First-visit policy config file(s) in priority order
+                                                                  (``schedule_task.opfv_policy_config``); every policy
+                                                                  must serve `first_visit_review`. Defaults to None.
+            policies (Optional[PolicyStack], optional): Ready-made policies, instead of `policy_config`. With neither,
+                                                        no policy (every patient keeps their preference). Defaults to None.
+
+        Raises:
+            ValueError: If both `policy_config` and `policies` are given.
         """
         super().__init__()
 
@@ -421,11 +434,37 @@ class OutpatientFirstScheduling(OutpatientTask):
         self.patient_reasoning_kwargs = {'reasoning_effort': 'low'} if 'gpt-5' in self.patient_model.lower() else {}
         self.staff_reasoning_kwargs = {'reasoning_effort': 'low'} if 'gpt-5' in self.admin_staff_mas.get_agent(self.name).model.lower() else {}
 
+        # Scheduling policies: from a policy config path or a ready-made `PolicyStack` (neither -> the defaults)
+        if policies is not None and policy_config is not None:
+            raise ValueError(colorstr("red", "Pass either `policy_config` or `policies`, not both."))
+        self.policy_config = policy_config
+        self.policies = policies if policies is not None else load_policy_config(policy_config, 'first_visit')
+        self._patient_records_cache, self._patient_records_source_cache = {}, None
+
+
+    def _load_patient_records(self, agent_test_data: dict) -> None:
+        """
+        Build the first-visit patients' records exposed to policies as `ctx.patient`, once per hospital's agent data,
+        and check that the data provides every patient field the `first_visit_review` policies require.
+
+        Args:
+            agent_test_data (dict): One hospital's agent data.
+        """
+        if self._patient_records_source_cache is agent_test_data:
+            return
+        records = first_visit_patient_records(agent_test_data)
+        if records:
+            self.policies.check_patient_fields(available_patient_fields(records.values()),
+                                               where=f"Agent data of {agent_test_data.get('metadata', {}).get('hospital_name', 'the hospital')}",
+                                               visit_type='first_visit')
+        self._patient_records_cache, self._patient_records_source_cache = records, agent_test_data
+
     
     def _init_simulation(self,
                          system_prompt_path: str,
                          environment: "HospitalEnvironment",
-                         additional_patient_conditions: dict = {}) -> OPFVSchedulingSimulation:
+                         additional_patient_conditions: dict = {},
+                         patient_name: Optional[str] = None) -> OPFVSchedulingSimulation:
         """
         Initialize an outpatient first-visit intake and scheduling simulation.
 
@@ -434,6 +473,8 @@ class OutpatientFirstScheduling(OutpatientTask):
             environment (HospitalEnvironment): Hospital environment configuration for the simulation.
             additional_patient_conditions (dict, optional): Additional patient-specific conditions for simulation control.
                                                             Defaults to {}.
+            patient_name (Optional[str], optional): The patient (their ground-truth name), whose record the policies
+                                                    see as `ctx.patient`. Defaults to None.
 
         Returns:
             OPFVSchedulingSimulation: Configured scheduling simulation instance.
@@ -458,7 +499,9 @@ class OutpatientFirstScheduling(OutpatientTask):
             preference_rejection_prob=self.preference_rejection_prob,
             preference_rejection_prob_decay=self.preference_rejection_prob_decay,
             fhir_integration=self.fhir_integration,
-            sanity_checker=self.sanity_checker, 
+            sanity_checker=self.sanity_checker,
+            policies=self.policies,
+            patient_record=self._patient_records_cache.get(patient_name),
         )
         return sim_environment
 
@@ -707,12 +750,15 @@ class OutpatientFirstScheduling(OutpatientTask):
             'schedule': missed['schedule'],
             'no_show_at': missed['no_show']['detected_at'],
         }
+        record = self._patient_records_cache.get(missed['patient']) or {}
         gt_data = [{
             'patient': missed['patient'],
             'department': missed['department'],
             'preference': preference,
             'preferred_doctor': preferred_doctor,
             'valid_from': valid_from,
+            'occupation': record.get('occupation'),
+            'distance': record.get('distance'),
             'rebook': rebook,
         }]
         results = init_result_dict()
@@ -730,7 +776,10 @@ class OutpatientFirstScheduling(OutpatientTask):
                 'preferred_doctor': preferred_doctor,
                 'date': missed['date'],
                 'start_time': hour_to_hhmmss(missed['schedule'][0]),
-            }
+                'occupation': gt_data[0]['occupation'],
+                'distance': gt_data[0]['distance'],
+            },
+            patient_name=missed['patient'],
         )
         doctor_information, result_dict, token_usage = run_with_retry(
             sim_environment.scheduling_simulate,
@@ -887,6 +936,7 @@ class OutpatientFirstScheduling(OutpatientTask):
         self._TIME_UNIT = self._metadata.get('time').get('interval_hour')
         self.sanity_checker = SanityChecker(self._START_HOUR, self._END_HOUR, self._TIME_UNIT)
         doctor_information = environment.get_general_doctor_info_from_fhir() if self.fhir_integration else agent_test_data.get('doctor')
+        self._load_patient_records(agent_test_data)
         if noshow_idx is not None:
             return self.noshow_rebooking_request(noshow_idx, agent_test_data, doctor_information, environment, verbose)
         patient_info, department, sanity = self._get_intake_information(gt, agent_results, doctor_information)
@@ -903,6 +953,8 @@ class OutpatientFirstScheduling(OutpatientTask):
                 'preference': preference,
                 'preferred_doctor': gt.get('attending_physician') if preference == 'doctor' else "Doesn't matter",
                 'valid_from': gt.get('valid_from') if preference == 'date' else None,
+                'occupation': gt.get('occupation'),
+                'distance': gt.get('distance'),
             } for preference in gt.get('preference')
         ]
 
@@ -933,7 +985,10 @@ class OutpatientFirstScheduling(OutpatientTask):
                 'preference': preference,
                 'preference_desc': preference_desc,
                 'preferred_doctor': gt_data[0]['preferred_doctor'],
-            }
+                'occupation': gt_data[0]['occupation'],
+                'distance': gt_data[0]['distance'],
+            },
+            patient_name=gt.get('patient'),
         )
     
         # Simulate the main scheduling task

@@ -79,7 +79,7 @@ HARNESS_PROMPT_ACCEPT_TAG = '#ACCEPT'
 HARNESS_PROMPT_CLOSE_TAGS = ('#KEEP_PREFERENCE', '#FORCE_ACCEPT')
 
 # Bundled staff negotiation prompts (under `h_adminsim/assets/prompts`) a chat can read as references
-HARNESS_REFERENCE_PROMPTS = ('staff_negotiation_policy_common_system.txt', 'staff_negotiation_policy_hospital_system.txt')
+HARNESS_REFERENCE_PROMPTS = ('staff_fu_negotiation_policy_common_system.txt', 'staff_fu_negotiation_policy_hospital_system.txt')
 
 # System prompt for an LLM writing policies with the harness tools (under `h_adminsim/assets/harness`)
 HARNESS_SYSTEM_PROMPT = 'system_prompt.md'
@@ -96,7 +96,7 @@ user choose."""
 HARNESS_TOOL_DESCRIPTIONS = {
     'get_policy_api': 'The policy API reference (rules, hooks, contexts, Decision, requires, config format, examples). Read it before writing a policy.',
     'describe_data': "What the server's agent data holds for the follow-up patients (each patient field: how many patients have it and which values occur) and what the simulator always provides whatever the data (built-in metrics, schedules, hospital state). Check it before planning: a rule that needs information neither listed here nor computable from it cannot run on this data.",
-    'list_policies': "Policy files (.py), policy configs (.yaml) and text files available now, with whether each can be edited and its path (use the config paths in `schedule_task.policy_config`). Only this chat's own files are editable; the reference configs and the bundled negotiation prompts (`staff_negotiation_policy_*.txt`, to start your own prompt from) are read only. Other chats' policies are not shown: each chat works on its own. Call it again for every new request: files may have changed.",
+    'list_policies': "Policy files (.py), policy configs (.yaml) and text files available now, with whether each can be edited and its path (use the config paths in `schedule_task.opfu_policy_config` / `opfv_policy_config`). Only this chat's own files are editable; the reference configs and the bundled follow-up negotiation prompts (`staff_fu_negotiation_policy_*.txt`, to start your own prompt from) are read only. Other chats' policies are not shown: each chat works on its own. Call it again for every new request: files may have changed.",
     'read_policy': 'The content of a policy file, policy config or text file (e.g. a bundled negotiation prompt).',
     'make_policy_template': 'A runnable policy skeleton (Python code with TODOs) and the policy config that loads it.',
     'make_metric_template': "A user-defined metric skeleton (a `Metric` computing one value per negotiation from the review context, in its own `<name>_metric.py`) and the config listing it under `metrics:`. Use it when no built-in metric measures what a rule needs; save it with the policy that reads it in one `save_policy` call and one config.",
@@ -110,6 +110,10 @@ HARNESS_TOOL_DESCRIPTIONS = {
 # the method of each hook, and the user-defined metric file
 HARNESS_TEMPLATE_DIR = 'templates'
 HARNESS_POLICY_TEMPLATE = 'policy.txt'
-HARNESS_HOOK_TEMPLATES = {'restrict': 'restrict_hook.txt', 'review': 'review_hook.txt'}
+HARNESS_HOOK_TEMPLATES = {
+    'follow_up_restrict': 'follow_up_restrict_hook.txt',
+    'follow_up_review': 'follow_up_review_hook.txt',
+    'first_visit_review': 'first_visit_review_hook.txt',
+}
 HARNESS_METRIC_TEMPLATE = 'metric.txt'
 HARNESS_EVALUATION_TEMPLATE = 'evaluation.txt'

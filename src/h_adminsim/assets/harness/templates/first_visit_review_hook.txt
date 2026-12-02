@@ -1,0 +1,12 @@
+    def first_visit_review(self, ctx: FirstVisitReviewContext) -> Optional[Decision]:
+        """
+        What to do with the first-visit patient's proposed appointment, against the department's earliest one.
+
+        Args:
+            ctx (FirstVisitReviewContext): The proposal, the earliest appointment and how much earlier it is.
+
+        Returns:
+            Optional[Decision]: The decision, or None to abstain.
+        """
+        # TODO: return Decision.keep() / Decision.auto() / Decision.negotiate(prompt_path=...), or None to abstain
+        return None
