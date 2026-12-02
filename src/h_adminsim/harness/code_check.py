@@ -3,11 +3,12 @@ import ast
 import yaml
 import inspect
 import importlib
-from typing import Union
+from typing import Optional, Union
 
 from h_adminsim.policy.builder import _config_paths, _resolve_file_source
+from h_adminsim.policy.registry import get_policy_class, registered_policies
 from h_adminsim.registry.errors import PolicyError
-from h_adminsim.registry.policy import POLICY_FILE_PREFIX
+from h_adminsim.registry.policy import POLICY_BUILTIN_PREFIX, POLICY_FILE_PREFIX, POLICY_HOOKS, POLICY_VISIT_HOOKS
 from h_adminsim.registry.harness import (
     HARNESS_CODE_MODULES,
     HARNESS_CODE_FORBIDDEN_ATTRS,
@@ -118,6 +119,22 @@ def check_code(source: str, filename: str = '<policy>') -> list[tuple[int, str]]
 
 
 
+def _read_yaml(path: str) -> dict:
+    """
+    Raises:
+        PolicyError: If the config is not readable or not valid YAML.
+    """
+    try:
+        with open(path) as f:
+            data = yaml.safe_load(f) or {}
+    except OSError as e:
+        raise PolicyError(f"Policy config not readable: {path} ({e})") from e
+    except yaml.YAMLError as e:
+        raise PolicyError(f"Invalid YAML in policy config {path}: {e}") from e
+    return data if isinstance(data, dict) else {}     # not a config: loading it reports the problem
+
+
+
 def config_code_files(paths: Union[str, os.PathLike, list]) -> list[str]:
     """
     The user code files policy configs load (`file:` sources of their policies, metrics and evaluations), read from
@@ -134,15 +151,7 @@ def config_code_files(paths: Union[str, os.PathLike, list]) -> list[str]:
     """
     files = []
     for path in _config_paths(paths):
-        try:
-            with open(path) as f:
-                data = yaml.safe_load(f) or {}
-        except OSError as e:
-            raise PolicyError(f"Policy config not readable: {path} ({e})") from e
-        except yaml.YAMLError as e:
-            raise PolicyError(f"Invalid YAML in policy config {path}: {e}") from e
-        if not isinstance(data, dict):
-            continue    # not a config; loading it reports the problem
+        data = _read_yaml(path)
         for key, kind in (('policies', 'policy'), ('metrics', 'metric'), ('evaluations', 'evaluation')):
             for entry in data.get(key) or []:
                 source = entry.get('source') if isinstance(entry, dict) else None
@@ -151,6 +160,91 @@ def config_code_files(paths: Union[str, os.PathLike, list]) -> list[str]:
                     if file not in files:
                         files.append(file)
     return files
+
+
+
+def _class_hooks(tree: ast.Module, class_name: str, seen: frozenset = frozenset()) -> Optional[set]:
+    """
+    The hooks a policy class of a parsed file defines, itself or through its bases.
+
+    Args:
+        tree (ast.Module): The parsed file.
+        class_name (str): The class.
+        seen (frozenset, optional): Classes already on the inheritance path (a cycle cannot be told). Defaults to empty.
+
+    Returns:
+        Optional[set]: The hook names, or None if they cannot be told without importing (the class is missing, or a
+                       base is neither in the file, `Policy`, nor a registered policy class).
+    """
+    node = next((n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == class_name), None)
+    if node is None or class_name in seen:
+        return None
+    hooks = {n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in POLICY_HOOKS}
+    hooks |= {t.id for n in node.body if isinstance(n, ast.Assign) for t in n.targets
+              if isinstance(t, ast.Name) and t.id in POLICY_HOOKS}
+    registered = {cls.__name__: cls for cls in registered_policies().values()}
+    for base in node.bases:
+        name = base.id if isinstance(base, ast.Name) else base.attr if isinstance(base, ast.Attribute) else None
+        if name is not None and any(isinstance(n, ast.ClassDef) and n.name == name for n in tree.body):
+            inherited = _class_hooks(tree, name, seen | {class_name})
+        elif name in registered:
+            inherited = {h for h in POLICY_HOOKS if registered[name].implements(h)}
+        else:
+            inherited = set() if name == 'Policy' else None
+        if inherited is None:
+            return None
+        hooks |= inherited
+    return hooks
+
+
+
+def _entry_hooks(source: str, base_dir: str) -> Optional[set]:
+    """
+    The hooks of one `policies:` entry's class, told without importing user code.
+
+    Raises:
+        PolicyError: If a ``builtin:`` name is unknown, or a ``file:`` source is malformed or missing.
+    """
+    if not source.startswith(POLICY_FILE_PREFIX):
+        cls = get_policy_class(source[len(POLICY_BUILTIN_PREFIX):] if source.startswith(POLICY_BUILTIN_PREFIX) else source)
+        return {h for h in POLICY_HOOKS if cls.implements(h)}
+    file, class_name = _resolve_file_source(source[len(POLICY_FILE_PREFIX):], base_dir, 'policy')
+    try:
+        with open(file) as f:
+            tree = ast.parse(f.read(), file)
+    except (OSError, SyntaxError, ValueError):
+        return None    # loading reports it
+    return _class_hooks(tree, class_name)
+
+
+
+def config_visit_types(path: Union[str, os.PathLike]) -> list[str]:
+    """
+    The visit types whose scheduling task may list a policy config (see `POLICY_CONFIG_TASK_KEYS`), told from the YAML
+    and the policies' code without importing it: those every listed policy has a hook of (`POLICY_VISIT_HOOKS`).
+    Metrics serve follow-ups only; a config with neither policies nor metrics (evaluations only) suits both.
+
+    Args:
+        path (Union[str, os.PathLike]): A policy config file, or ``builtin:<name>``.
+
+    Raises:
+        PolicyError: If the config is missing or not valid YAML, a ``builtin:`` policy is unknown, or a ``file:``
+                     source is malformed or missing.
+
+    Returns:
+        list[str]: Visit types in `POLICY_VISIT_HOOKS` order; empty if the policies serve different visit types, or
+                   the hooks of one cannot be told (e.g. its class subclasses one from another file).
+    """
+    path = _config_paths(path)[0]
+    data = _read_yaml(path)
+    types = list(POLICY_VISIT_HOOKS)
+    if data.get('metrics'):
+        types = [t for t in types if t == 'follow_up_visit']
+    for entry in data.get('policies') or []:
+        source = entry.get('source') if isinstance(entry, dict) else None
+        hooks = _entry_hooks(source, os.path.dirname(path)) if isinstance(source, str) and source else None
+        types = [t for t in types if hooks and set(POLICY_VISIT_HOOKS[t]) & hooks]
+    return types
 
 
 

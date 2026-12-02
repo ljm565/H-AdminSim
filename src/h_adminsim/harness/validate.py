@@ -31,7 +31,7 @@ from h_adminsim.harness.code_check import check_code, config_code_issues
 from h_adminsim.harness.samples import sample_contexts, agent_data_digest
 from h_adminsim.utils.common_utils import str_to_datetime
 from h_adminsim.utils.filesys_utils import get_files, json_load
-from h_adminsim.utils.policy_utils import followup_patient_records, available_patient_fields, thaw
+from h_adminsim.utils.policy_utils import first_visit_patient_records, followup_patient_records, available_patient_fields, thaw
 
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(h_adminsim.__file__))
 
@@ -40,20 +40,22 @@ _NONDETERMINISTIC_MODULES = ('random', 'secrets', 'uuid')
 
 
 
-def load_patient_records(agent_data_path: str) -> list[dict]:
+def load_patient_records(agent_data_path: str, visit_type: str = 'follow_up_visit') -> list[dict]:
     """
-    Patient records (as `ctx.patient` holds them) of every follow-up patient in the agent data.
+    Patient records (as `ctx.patient` holds them) of every patient of one visit type in the agent data.
 
     Args:
         agent_data_path (str): An agent data JSON file, or a directory of them.
+        visit_type (str, optional): ``'follow_up_visit'`` or ``'first_visit'``. Defaults to 'follow_up_visit'.
 
     Returns:
         list[dict]: The records, one per patient.
     """
     files = [agent_data_path] if agent_data_path.endswith('.json') else get_files(agent_data_path, ext='json')
+    of_visit = first_visit_patient_records if visit_type == 'first_visit' else followup_patient_records
     records = {}
     for path in files:
-        records.update(followup_patient_records(json_load(path)))
+        records.update(of_visit(json_load(path)))
     return list(records.values())
 
 
@@ -188,21 +190,23 @@ def _source_files(stack: PolicyStack) -> dict:
 
 
 
-def _check_patient_fields(stack: PolicyStack, report: Report, records: list, label: str) -> bool:
+def _check_patient_fields(stack: PolicyStack, report: Report, records: list, label: str,
+                          visit_type: str = 'follow_up_visit') -> bool:
     """
-    Check that the patient records hold every patient field the stack requires.
+    Check that the patient records hold every patient field the stack's policies of one visit type require.
 
     Args:
         stack (PolicyStack): The policies.
         report (Report): Report a missing field is added to.
-        records (list): Patient records.
+        records (list): Patient records of that visit type.
         label (str): Name of the records' origin, for the message.
+        visit_type (str, optional): ``'follow_up_visit'`` or ``'first_visit'``. Defaults to 'follow_up_visit'.
 
     Returns:
         bool: True if every required field is present.
     """
     try:
-        stack.check_patient_fields(available_patient_fields(records), where=label)
+        stack.check_patient_fields(available_patient_fields(records), where=label, visit_type=visit_type)
         return True
     except PolicyRequirementError as e:
         report.error('missing_patient_fields', e)
@@ -749,6 +753,43 @@ def _operating_window(agent_data_path: str) -> dict:
 
 
 
+def _warn_first_visit_untested(stack: PolicyStack, report: Report) -> None:
+    for p in stack.first_visit_reviewers:
+        report.warning('first_visit_untested', f"`{p.id}`.first_visit_review is not smoke-tested (the samples are follow-up "
+                                               f"ones): it was checked for its definition only, so run a test simulation "
+                                               f"of first visits before relying on it.")
+
+
+
+def _check_first_visit_data(stack: PolicyStack, report: Report, agent_data_path: str) -> None:
+    """
+    Check the first-visit patient fields the policies require against the agent data. First-visit hooks have no
+    smoke-test samples, so they (and any evaluations of the configs) are checked for their definition only.
+
+    Args:
+        stack (PolicyStack): The first-visit policies.
+        report (Report): Report the findings are added to.
+        agent_data_path (str): An agent data JSON file or directory.
+    """
+    try:
+        records = load_patient_records(agent_data_path, 'first_visit')
+    except Exception as e:
+        report.error('agent_data_unreadable', f"Could not read agent data {agent_data_path}: {type(e).__name__}: {e}")
+        return
+    if not records:
+        report.error('no_first_visit_patients', f"{agent_data_path} has no first-visit patients to check the policies against.")
+        return
+    report.info['agent_data_patients'] = len(records)
+    if not _check_patient_fields(stack, report, records, agent_data_path, 'first_visit'):
+        return
+    _warn_first_visit_untested(stack, report)
+    if stack.evaluations:
+        report.warning('evaluations_untested', f"Evaluations {[e.id for e in stack.evaluations]} are not smoke-tested in a "
+                                               f"first-visit list (their sample run is built from follow-up samples); list "
+                                               f"them in a follow-up config to test them.")
+
+
+
 def _smoke_with_data(stack: PolicyStack, report: Report, agent_data_path: str, sample_dir: Optional[str] = None) -> None:
     """
     Check the required patient fields against the agent data, build (or reuse) the smoke-test samples from it, and run
@@ -781,10 +822,7 @@ def _smoke_with_data(stack: PolicyStack, report: Report, agent_data_path: str, s
     report.info['samples'] = {'review': len(review_ctxs), 'restrict': len(restrict_ctxs),
                               'digest': agent_data_digest(agent_data_path)[:12]}
     _smoke(stack, report, review_ctxs, restrict_ctxs, records)
-    for p in stack.first_visit_reviewers:
-        report.warning('first_visit_untested', f"`{p.id}`.first_visit_review is not smoke-tested (the samples are follow-up "
-                                               f"ones): it was checked for its definition only, so run a test simulation "
-                                               f"of first visits before relying on it.")
+    _warn_first_visit_untested(stack, report)
     if stack.evaluations:
         window = _operating_window(agent_data_path)
         capacity = capacity_table(_first_hospital(agent_data_path), window['start_hour'], window['end_hour'])
@@ -882,7 +920,8 @@ def validate_policy(path: str,
 def validate_config(paths: Union[str, os.PathLike, list],
                     *,
                     agent_data_path: str,
-                    sample_dir: Optional[str] = None) -> Report:
+                    sample_dir: Optional[str] = None,
+                    visit_type: Optional[str] = None) -> Report:
     """
     Check policy config files as a run would load them (in priority order), then smoke-test the combined policies and
     metrics on sample contexts. Never raises on a broken config or policy.
@@ -892,6 +931,10 @@ def validate_config(paths: Union[str, os.PathLike, list],
         agent_data_path (str): Agent data the smoke-test samples are built from (it must hold the required patient
                                fields).
         sample_dir (Optional[str], optional): Directory caching the samples (see `sample_contexts`). Defaults to None.
+        visit_type (Optional[str], optional): The scheduling task the configs are listed for (``'first_visit'`` or
+            ``'follow_up_visit'``), loaded as that task's list (`load_policy_config`). A first-visit list is checked
+            against the first-visit patients and not smoke-tested (there are no first-visit samples). None loads the
+            configs as they are. Defaults to None.
 
     Returns:
         Report: The findings; ``info`` holds the loaded policies, metrics and evaluations and the smoke-test outcomes
@@ -914,7 +957,7 @@ def validate_config(paths: Union[str, os.PathLike, list],
         return report
 
     try:
-        stack = load_policy_config(paths)
+        stack = load_policy_config(paths, visit_type)
     except PolicyError as e:
         code = 'composition' if isinstance(e, PolicyCompositionError) else \
             'requirement' if isinstance(e, PolicyRequirementError) else 'config_invalid'
@@ -930,5 +973,8 @@ def validate_config(paths: Union[str, os.PathLike, list],
         tree = _parse(path, report)
         if tree is not None:
             _static_checks(tree, path, report)
-    _smoke_with_data(stack, report, agent_data_path, sample_dir)
+    if visit_type == 'first_visit':
+        _check_first_visit_data(stack, report, agent_data_path)
+    else:
+        _smoke_with_data(stack, report, agent_data_path, sample_dir)
     return report
