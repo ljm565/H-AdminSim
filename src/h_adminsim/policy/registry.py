@@ -3,6 +3,7 @@ from typing import Any
 from h_adminsim.registry.errors import PolicyError
 from h_adminsim.registry.policy import (
     POLICY_HOOKS,
+    POLICY_VISIT_HOOKS,
     POLICY_RENAMED_HOOKS,
     POLICY_REQUIRES_METRIC_PREFIX,
     POLICY_REQUIRES_PATIENT_PREFIX,
@@ -150,7 +151,8 @@ def validate_metric_class(cls: Any) -> type:
         cls (Any): The candidate class.
 
     Raises:
-        PolicyError: If `cls` is not a `Metric` subclass, has no `name`, or does not implement `compute`.
+        PolicyError: If `cls` is not a `Metric` subclass, has no `name`, does not implement `compute`, or has an unknown
+                     `visit_type`.
 
     Returns:
         type: `cls`.
@@ -163,6 +165,10 @@ def validate_metric_class(cls: Any) -> type:
     
     if cls.compute is Metric.compute:
         raise PolicyError(colorstr("red", f"Metric `{cls.name}` does not implement `compute`."))
+
+    if cls.visit_type not in POLICY_VISIT_HOOKS:
+        raise PolicyError(colorstr("red", f"Metric `{cls.name}`.visit_type must be one of {list(POLICY_VISIT_HOOKS)}, "
+                                          f"got {cls.visit_type!r}."))
     
     _validate_requires(cls, 'Metric')
     return cls

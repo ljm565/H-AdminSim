@@ -658,12 +658,14 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
         return prediction
     
 
-    def _appointment(self, proposal: dict) -> dict:
+    @staticmethod
+    def appointment(proposal: dict, utc_offset: Union[int, float, str, None]) -> dict:
         """
         One appointment of a ``{'schedule': {doctor: {date, start, end}}}`` proposal, as review contexts show it.
 
         Args:
             proposal (dict): A staff proposal (or an `asap` counterfactual) in the post-processed format.
+            utc_offset (Union[int, float, str, None]): The hospital's UTC offset (`HospitalEnvironment._utc_offset`).
 
         Returns:
             dict: ``{'doctor', 'date', 'start', 'end', 'starts_at'}`` (``starts_at`` as ISO time).
@@ -671,7 +673,7 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
         doctor = next(iter(proposal['schedule']))
         slot = proposal['schedule'][doctor]
         return {'doctor': doctor, 'date': slot['date'], 'start': slot['start'], 'end': slot['end'],
-                'starts_at': get_iso_time(slot['start'], slot['date'], utc_offset=self.environment._utc_offset)}
+                'starts_at': get_iso_time(slot['start'], slot['date'], utc_offset=utc_offset)}
 
 
     @staticmethod
@@ -689,22 +691,49 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
         return f"{appointment['doctor']}, {weekday} {appointment['date']} at {hour_to_hhmmss(appointment['start'])[:5]}"
 
 
-    def _earliest_appointment(self, filtered_doctor_information: dict, preferred_doctor: str) -> Optional[dict]:
+    @staticmethod
+    def earliest_appointment(rules: SchedulingRule, filtered_doctor_information: dict, preferred_doctor: str) -> Optional[dict]:
         """
         The department's earliest open appointment from now (`asap`), on a tie the patient's own doctor's.
 
         Args:
+            rules (SchedulingRule): The scheduling rule at the current time.
             filtered_doctor_information (dict): The department's doctors and their schedules.
             preferred_doctor (str): The doctor of the patient's proposal.
 
         Returns:
             Optional[dict]: The appointment as a post-processed proposal, or None when the department has no opening.
         """
-        candidates = [c.split(';;;') for c in self.rules.get_all(filtered_doctor_information)]
+        candidates = [c.split(';;;') for c in rules.get_all(filtered_doctor_information)]
         if not candidates:
             return None
         doctor, start = min(candidates, key=lambda c: (str_to_datetime(c[1]), c[0] != preferred_doctor, c[0]))
         return OPFVSchedulingSimulation.postprocessing('tool_calling', {'doctor': [doctor], 'schedule': [start]}, filtered_doctor_information)
+
+
+    @staticmethod
+    def review_metrics(preference: str, P: dict, T: dict, preferred_doctor: Optional[str], valid_from: Optional[str]) -> dict:
+        """
+        The built-in first-visit metrics (`POLICY_FIRST_VISIT_METRIC_IDS`) of a proposal against the earliest appointment.
+
+        Args:
+            preference (str): The preference the proposal was made for (``'doctor'`` or ``'date'``).
+            P (dict): The proposed appointment (see `appointment`).
+            T (dict): The department's earliest appointment (see `appointment`).
+            preferred_doctor (Optional[str]): The doctor the patient asked for.
+            valid_from (Optional[str]): The date the patient asked to start from.
+
+        Returns:
+            dict: ``{'advance_hours', 'advance_days', 'same_slot', 'doctor_change', 'before_valid_from'}``.
+        """
+        advance_hours = round(hours_between(P['starts_at'], T['starts_at']), 4)
+        return {
+            'advance_hours': advance_hours,
+            'advance_days': round(advance_hours / 24, 4),
+            'same_slot': (T['doctor'], T['date'], T['start']) == (P['doctor'], P['date'], P['start']),
+            'doctor_change': preference == 'doctor' and T['doctor'] != preferred_doctor,
+            'before_valid_from': preference == 'date' and bool(valid_from) and compare_iso_time(valid_from, T['date']),
+        }
 
 
     def _init_review_record(self, preference: Optional[str]) -> dict:
@@ -720,6 +749,7 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
         return {
             'preference': preference,
             **{m: None for m in ('advance_hours', 'advance_days', 'same_slot', 'doctor_change', 'before_valid_from')},
+            **{m.id: None for m in self.policies.first_visit_metrics},   # user-defined metrics (see `h_adminsim.policy.Metric`)
             '_P': None,
             '_T': None,
             'negotiation_action': None,
@@ -735,8 +765,9 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
                             gt_patient_condition: dict,
                             filtered_doctor_information: dict) -> tuple[dict, Optional[dict]]:
         """
-        Compare the staff's proposal for a doctor or date preference (P) with the department's earliest appointment (T)
-        and ask the `first_visit_review` policies what to do (``keep`` with nobody deciding when none is set).
+        Compare the staff's proposal for a doctor or date preference (P) with the department's earliest appointment (T),
+        compute the first-visit user metrics, and ask the `first_visit_review` policies what to do (``keep`` with nobody
+        deciding when none is set).
 
         Args:
             proposal (dict): The staff's proposal for the patient's preference.
@@ -749,26 +780,25 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
         """
         preference = gt_patient_condition['preference']
         record = self._init_review_record(preference)
-        asap = self._earliest_appointment(filtered_doctor_information, next(iter(proposal['schedule'])))
+        asap = self.earliest_appointment(self.rules, filtered_doctor_information, next(iter(proposal['schedule'])))
         if asap is None:
             return record, None
 
-        P, T = self._appointment(proposal), self._appointment(asap)
-        advance_hours = round(hours_between(P['starts_at'], T['starts_at']), 4)
-        valid_from = gt_patient_condition.get('valid_from')
-        metrics = {
-            'advance_hours': advance_hours,
-            'advance_days': round(advance_hours / 24, 4),
-            'same_slot': (T['doctor'], T['date'], T['start']) == (P['doctor'], P['date'], P['start']),
-            'doctor_change': preference == 'doctor' and T['doctor'] != gt_patient_condition.get('preferred_doctor'),
-            'before_valid_from': preference == 'date' and bool(valid_from) and compare_iso_time(valid_from, T['date']),
-        }
+        utc_offset = self.environment._utc_offset
+        P, T = self.appointment(proposal, utc_offset), self.appointment(asap, utc_offset)
+        metrics = self.review_metrics(preference, P, T, gt_patient_condition.get('preferred_doctor'),
+                                      gt_patient_condition.get('valid_from'))
         context = FirstVisitReviewContext(
             preference=preference,
             metrics=metrics,
             patient=self.patient_record,
             schedules={'preferred': P, 'hospital': T},
         )
+        custom = self.policies.compute_first_visit_metrics(context)    # user-defined metrics (`Metric.visit_type`)
+        if custom:
+            metrics = {**metrics, **custom}
+            context = FirstVisitReviewContext(preference=preference, metrics=metrics, patient=self.patient_record,
+                                              schedules={'preferred': P, 'hospital': T})
         decision = self.policies.first_visit_review(context)
         self._last_decision, self._negotiation_agent = decision, None
         record.update({
@@ -929,8 +959,9 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
                                 else 'forced' if '#FORCE_ACCEPT' in pitch.response else 'accepted'
                             pred_schedule = prediction['result'] if negotiation_outcome == 'kept' else asap_schedule
                             # A statement of what is booked (the proposal templates ask a question, which reads oddly here)
+                            booked = self.appointment(pred_schedule, self.environment._utc_offset)
                             pitch.response = f"{self.NEGOTIATION_CLOSING_LEAD[negotiation_outcome]} " \
-                                             f"That's {self._summarize_appointment(self._appointment(pred_schedule))}."
+                                             f"That's {self._summarize_appointment(booked)}."
 
                             self._record_staff_turn('scheduling', pitch)
                             break

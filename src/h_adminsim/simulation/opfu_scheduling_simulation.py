@@ -252,7 +252,7 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
             'decided_by': None,              # id of the policy that made `negotiation_action`
             'negotiation_outcome': 'none',   # 'accepted' | 'forced' | 'kept' | 'auto' | 'none' (booked _T on accepted/forced/auto)
             'negotiation_rounds': 0,         # number of staff persuasion pitches
-            **{m.id: None for m in self.policies.metrics},   # user-defined metrics (see `h_adminsim.policy.Metric`)
+            **{m.id: None for m in self.policies.follow_up_metrics},   # user-defined metrics (see `h_adminsim.policy.Metric`)
         }
 
     

@@ -15,6 +15,55 @@ from h_adminsim.utils.filesys_utils import get_files, json_load, json_save_fast
 
 
 TASK = 'follow_up_visit_scheduling'
+FIRST_VISIT_TASK = 'first_visit_scheduling'
+
+
+
+def _task_records(task: Optional[dict]) -> list:
+    """
+    The result records of one scheduling task, ``{'gt', 'pred', 'status', 'status_code'}`` each, with the infinite
+    metrics saved as 'inf' (a free win's ``gpc`` / ``ti``) turned back into floats.
+
+    Args:
+        task (Optional[dict]): The task's columns in a ``*_result.json`` (None without the task).
+
+    Returns:
+        list: The records, in order.
+    """
+    keys = ('gt', 'pred', 'status', 'status_code')
+    columns = {k: _flat((task or {}).get(k) or []) for k in keys}
+    records = [dict(zip(keys, values)) for values in zip(*(columns[k] for k in keys))]
+    for r in records:
+        pred = r['pred']
+        if isinstance(pred, dict) and isinstance(pred.get('negotiation_metrics'), dict):
+            r['pred'] = {**pred, 'negotiation_metrics': decode_non_finite(pred['negotiation_metrics'])}
+    return records
+
+
+
+def _latest_bookings(records: list) -> list:
+    """
+    Each patient's latest successful booking of one task, in booking order, with the ``negotiation_metrics`` of the
+    patient's original booking when a later one (moved by the simulation) carries none.
+
+    Args:
+        records (list): The task's result records.
+
+    Returns:
+        list: The booking dicts.
+    """
+    latest, decided = {}, {}
+    for r in records:
+        booking = r['pred']
+        if r['status'] is not True or not isinstance(booking, dict) or 'patient' not in booking:
+            continue
+        name = booking['patient']
+        if 'negotiation_metrics' in booking:
+            decided.setdefault(name, booking['negotiation_metrics'])
+        elif name in decided:    # a booking moved by the simulation carries no decision of its own
+            booking = {**booking, 'negotiation_metrics': decided[name]}
+        latest[name] = booking
+    return list(latest.values())
 
 
 
@@ -35,12 +84,15 @@ def _flat(values: Iterable) -> list:
 @dataclass(frozen=True)
 class RunData:
     """
-    One follow-up simulation run, as an `Evaluation` sees it.
+    One simulation run, as an `Evaluation` sees it: its follow-up scheduling (``records``, ``bookings``, ``patients``,
+    ``capacity``) and its first-visit scheduling (``first_visit_records``, ``first_visit_bookings``,
+    ``first_visit_patients``); the side a run did not simulate is empty.
 
     Fields:
         path: The run's results directory.
         result_file: The run's ``*_result.json``.
-        metadata: The run's ``_metadata`` (operating window, ``policies``, ``metrics``, ``evaluations``).
+        metadata: The run's ``_metadata`` (operating window, ``policies``, ``metrics``, ``first_visit_policies``,
+            ``first_visit_metrics``, ``evaluations``).
         records: Every follow-up result record in order, ``{'gt', 'pred', 'status', 'status_code'}``: the bookings and
             the cancellation / rescheduling / no-show rebooking events, successful or not.
         patients: ``{patient name: patient record}`` of the follow-up patients, the records policies see as
@@ -50,6 +102,11 @@ class RunData:
             hours of the devices open that day and the hours already booked before the run (fixed schedule). The
             follow-up bookings' hours are in ``bookings`` (``test[].schedule``), so a (test, date)'s booked share is
             ``(fixed_h + its booked follow-up hours) / work_h``. Empty when the run's agent data is not found.
+        first_visit_records: Every first-visit scheduling result record in order, as ``records`` (the bookings and the
+            cancellation / rescheduling / no-show rebooking events).
+        first_visit_patients: ``{patient name: patient record}`` of the first-visit patients, as the
+            `first_visit_review` policies see them (e.g. ``birthDate``, ``distance``, ``occupation``, ``urgency``).
+            Empty when the run's agent data is not found.
     """
     path: str
     result_file: str
@@ -57,6 +114,8 @@ class RunData:
     records: list = field(default_factory=list)
     patients: dict = field(default_factory=dict)
     capacity: dict = field(default_factory=dict)
+    first_visit_records: list = field(default_factory=list)
+    first_visit_patients: dict = field(default_factory=dict)
 
     @property
     def bookings(self) -> list:
@@ -80,18 +139,30 @@ class RunData:
         Returns:
             list: The booking dicts.
         """
-        latest, decided = {}, {}
-        for r in self.records:
-            booking = r['pred']
-            if r['status'] is not True or not isinstance(booking, dict) or 'patient' not in booking:
-                continue
-            name = booking['patient']
-            if 'negotiation_metrics' in booking:
-                decided.setdefault(name, booking['negotiation_metrics'])
-            elif name in decided:    # a booking moved by the simulation carries no decision of its own
-                booking = {**booking, 'negotiation_metrics': decided[name]}
-            latest[name] = booking
-        return list(latest.values())
+        return _latest_bookings(self.records)
+
+
+    @property
+    def first_visit_bookings(self) -> list:
+        """
+        Each first-visit patient's booking, one per patient in booking order: the latest successful one (a booking the
+        simulation moved earlier on its own keeps the ``negotiation_metrics`` of the original one; a cancelled one has
+        ``status`` ``'cancelled'``, a missed one ``'no_show'`` unless the patient rebooked).
+
+        Each booking carries ``patient``, ``department``, ``attending_physician`` (the booked doctor), ``date``,
+        ``schedule`` ``[start_hour, end_hour]``, ``preference`` (what it was booked for: ``'asap'`` once moved to the
+        earliest appointment), ``preferred_doctor``, ``valid_from`` and ``negotiation_metrics``: the preference the
+        patient asked for, the built-in first-visit metrics (``advance_hours``, ``advance_days``, ``same_slot``,
+        ``doctor_change``, ``before_valid_from``; None when there was nothing to review, e.g. an ``asap`` patient),
+        ``_P`` / ``_T`` (the proposed and the earliest appointment: ``doctor``, ``date``, ``start``, ``end``,
+        ``starts_at``), the first-visit user metrics, the deciding policy's ``record`` fields, ``decided_by``,
+        ``negotiation_action``, ``negotiation_outcome`` (``'accepted'`` / ``'forced'`` / ``'auto'``: booked the
+        earliest appointment, ``'kept'``: the patient declined, ``'none'``) and ``negotiation_rounds``.
+
+        Returns:
+            list: The booking dicts.
+        """
+        return _latest_bookings(self.first_visit_records)
 
 
     @property
@@ -106,8 +177,20 @@ class RunData:
 
     @property
     def metrics(self) -> list:
-        """The run's user-defined negotiation metrics (``_metadata.metrics``)."""
+        """The run's follow-up user-defined negotiation metrics (``_metadata.metrics``)."""
         return list(self.metadata.get('metrics') or [])
+
+
+    @property
+    def first_visit_policies(self) -> list:
+        """The run's first-visit policies (``_metadata.first_visit_policies``)."""
+        return list(self.metadata.get('first_visit_policies') or [])
+
+
+    @property
+    def first_visit_metrics(self) -> list:
+        """The run's first-visit user-defined metrics (``_metadata.first_visit_metrics``)."""
+        return list(self.metadata.get('first_visit_metrics') or [])
 
 
     @classmethod
@@ -123,42 +206,37 @@ class RunData:
 
         Raises:
             FileNotFoundError: If no ``*_result.json`` is found under `path`.
-            PolicyError: If the run has no follow-up results.
+            PolicyError: If the run has neither follow-up nor first-visit scheduling results.
 
         Returns:
             RunData: The run.
         """
-        from h_adminsim.utils.policy_utils import run_policies, followup_patient_records
+        from h_adminsim.utils.policy_utils import run_policies, followup_patient_records, first_visit_patient_records
 
         files = sorted(get_files(path, '_result.json'))
         if not files:
             raise FileNotFoundError(f"No '*_result.json' under {path}")
         data = json_load(files[0])
         metadata = data.get('_metadata') or {}
-        run_policies(metadata, where=files[0])
-        task = data.get(TASK)
-        if task is None:
-            raise PolicyError(colorstr("red", f"{files[0]}: no follow-up scheduling results to evaluate."))
-        keys = ('gt', 'pred', 'status', 'status_code')
-        columns = {k: _flat(task.get(k) or []) for k in keys}
-        records = [dict(zip(keys, values)) for values in zip(*(columns[k] for k in keys))]
-        for r in records:   # infinite metrics (a free win's gpc / ti) are saved as 'inf'; give evaluations floats
-            pred = r['pred']
-            if isinstance(pred, dict) and isinstance(pred.get('negotiation_metrics'), dict):
-                r['pred'] = {**pred, 'negotiation_metrics': decode_non_finite(pred['negotiation_metrics'])}
+        if data.get(TASK) is not None:
+            run_policies(metadata, where=files[0])     # refuses follow-up results in the pre-plugin format
+        elif data.get(FIRST_VISIT_TASK) is None:
+            raise PolicyError(colorstr("red", f"{files[0]}: no scheduling results to evaluate."))
+        records, first_visit_records = _task_records(data.get(TASK)), _task_records(data.get(FIRST_VISIT_TASK))
 
         agent_data = agent_data or _args_agent_data(path)
-        patients, capacity = {}, {}
+        patients, first_visit_patients, capacity = {}, {}, {}
         if agent_data and os.path.exists(agent_data):
             sources = [agent_data] if agent_data.endswith('.json') else sorted(get_files(agent_data, ext='json'))
             hospital = os.path.basename(files[0]).split('_agent_result')[0]
             for source in sources:
                 data = json_load(source)
                 patients.update(followup_patient_records(data))
+                first_visit_patients.update(first_visit_patient_records(data))
                 if len(sources) == 1 or os.path.basename(source).split('_agent')[0] == hospital:
                     capacity = capacity_table(data, metadata.get('start_hour'), metadata.get('end_hour'))
         return cls(path=path, result_file=files[0], metadata=metadata, records=records, patients=patients,
-                   capacity=capacity)
+                   capacity=capacity, first_visit_records=first_visit_records, first_visit_patients=first_visit_patients)
 
 
 
@@ -245,9 +323,11 @@ class Evaluation:
     """
     Base class of a user-defined evaluation: turns one finished run (`RunData`) into a JSON-serializable dict.
 
-    Evaluations read what the simulation recorded: each booking's ``negotiation_metrics`` (including user metrics and
-    whatever a `follow_up_review` policy put in its decision's ``record``), its ``restrictions`` per
-    `follow_up_restrict` policy, its booked tests, and the run metadata. Like a policy, an evaluation is a dataclass whose fields are its configuration.
+    Evaluations read what the simulation recorded: each follow-up booking's ``negotiation_metrics`` (including user
+    metrics and whatever a `follow_up_review` policy put in its decision's ``record``), its ``restrictions`` per
+    `follow_up_restrict` policy and its booked tests; each first-visit booking's appointment and ``negotiation_metrics``
+    (the first-visit metrics and the `first_visit_review` decision); and the run metadata. An evaluation may read
+    either side or both. Like a policy, an evaluation is a dataclass whose fields are its configuration.
 
     Result format: a flat dict whose values are shown side by side for the compared runs, by their kind
     (`evaluation_value_kind`):

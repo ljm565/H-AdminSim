@@ -27,6 +27,9 @@ from h_adminsim.policy.context import RestrictContext, ReviewContext, FirstVisit
 
 # Objectives a review hook's decisions may book (the first one is the default of a decision without one)
 _REVIEW_OBJECTIVES = {'follow_up_review': POLICY_SUPPORTED_OBJECTIVES, 'first_visit_review': POLICY_FIRST_VISIT_OBJECTIVES}
+# The review hook and the built-in metrics of each visit type (user metrics of a visit type serve its review hook)
+_REVIEW_HOOKS = {'follow_up_visit': 'follow_up_review', 'first_visit': 'first_visit_review'}
+_BUILTIN_METRICS = {'follow_up_visit': POLICY_BUILTIN_METRIC_IDS, 'first_visit': POLICY_FIRST_VISIT_METRIC_IDS}
 
 
 
@@ -75,8 +78,9 @@ class PolicyStack:
           policy abstains, the patient keeps their preference.
         - ``follow_up_restrict``: every policy applies; the blocked pairs are combined (union), so order does not matter.
 
-    User-defined metrics (`Metric`) are computed for each follow-up negotiation before the `follow_up_review` policies
-    are asked, and every `follow_up_review` policy sees them in ``ctx.metrics``.
+    User-defined metrics (`Metric`) are computed for each review of their visit type before its review policies are
+    asked (follow-up: `follow_up_review`, first-visit: `first_visit_review`), and every such policy sees them in
+    ``ctx.metrics``.
 
     Outputs are validated here, so a misbehaving policy fails loudly at the call that produced the bad value rather
     than deep inside scheduling.
@@ -89,16 +93,17 @@ class PolicyStack:
         Args:
             policies (Sequence[Policy], optional): The run's policies in priority order. A policy without an `id`
                                                    (built without the builder) gets its `name`. Defaults to ().
-            metrics (Sequence[Metric], optional): User-defined negotiation metrics, computed in this order. A metric's
-                                                  `id` is its key in ``ctx.metrics``. Defaults to ().
+            metrics (Sequence[Metric], optional): User-defined negotiation metrics, computed in this order for the
+                                                  reviews of each one's `visit_type`. A metric's `id` is its key in
+                                                  ``ctx.metrics``. Defaults to ().
             evaluations (Sequence[Evaluation], optional): User-defined evaluations of the finished run (not used during
                                                           the simulation; see `run_evaluations`). Defaults to ().
 
         Raises:
             PolicyCompositionError: If two policies, metrics or evaluations share an id, or a metric id is a reserved name
                                     (a built-in metric or a record field the simulation owns).
-            PolicyRequirementError: If a policy or metric requires a metric that is neither built-in nor listed (for a
-                                    metric: listed before it).
+            PolicyRequirementError: If a policy or metric requires a metric that is not computed for the reviews it
+                                    serves (neither built-in for them nor listed; for a metric: listed before it).
         """
         self.policies = list(policies)
         self.metrics = list(metrics)
@@ -119,23 +124,25 @@ class PolicyStack:
             raise PolicyCompositionError(colorstr("red", f"Metric ids {reserved} are reserved names (built-in metrics or record "
                                                          f"fields); choose other ids."))
 
-        # Check that every required metric is computed for the hook that reads it: a follow-up review sees the built-in
-        # negotiation metrics and the user metrics (a metric: those listed before it), a first-visit review its own
-        user = [m.id for m in self.metrics]
-        readers = [(m, POLICY_BUILTIN_METRIC_IDS | set(user[:i])) for i, m in enumerate(self.metrics)]
+        # Check that every required metric is computed for the review that reads it: a review of one visit type sees
+        # that visit type's built-in metrics and user metrics (a metric: those listed before it)
+        user = {vt: [m.id for m in self.metrics_of(vt)] for vt in _REVIEW_HOOKS}
+        readers = [(m, _BUILTIN_METRICS[vt] | set(user[vt][:i])) for vt in _REVIEW_HOOKS for i, m in enumerate(self.metrics_of(vt))]
         for p in self.policies:
             visible = set()
-            if p.implements('follow_up_review'):
-                visible |= POLICY_BUILTIN_METRIC_IDS | set(user)
-            if p.implements('first_visit_review'):
-                visible |= POLICY_FIRST_VISIT_METRIC_IDS
+            for vt, hook in _REVIEW_HOOKS.items():
+                if p.implements(hook):
+                    visible |= _BUILTIN_METRICS[vt] | set(user[vt])
             readers.append((p, visible))
+        everything = set().union(*_BUILTIN_METRICS.values(), *map(set, user.values()))
         missing = []
         for obj, visible in readers:
             for m in sorted(_declared(obj, POLICY_REQUIRES_METRIC_PREFIX) - visible - {'preference'}):
-                if isinstance(obj, Metric) and m in user:
+                if isinstance(obj, Metric) and m in user[obj.visit_type]:
                     why = 'must be listed before it under `metrics:`'
-                elif m in POLICY_BUILTIN_METRIC_IDS | POLICY_FIRST_VISIT_METRIC_IDS | set(user):
+                elif isinstance(obj, Metric) and m in everything:
+                    why = f"is not computed for its `visit_type` ({obj.visit_type})"
+                elif m in everything:
                     why = 'is not computed for the review hook(s) it implements'
                 else:
                     why = 'is neither built-in nor listed under `metrics:`'
@@ -143,8 +150,9 @@ class PolicyStack:
         if missing:
             lines = '\n'.join(missing)
             raise PolicyRequirementError(colorstr("red", f"Required metrics are not computed:\n{lines}\n"
-                                                         f"Built-in metrics: follow-up {sorted(POLICY_BUILTIN_METRIC_IDS)} (and "
-                                                         f"the user metrics), first-visit {sorted(POLICY_FIRST_VISIT_METRIC_IDS)}."))
+                                                         f"Built-in metrics: follow-up {sorted(POLICY_BUILTIN_METRIC_IDS)}, "
+                                                         f"first-visit {sorted(POLICY_FIRST_VISIT_METRIC_IDS)} (and the user "
+                                                         f"metrics of each visit type)."))
 
         self._by_hook = {hook: [p for p in self.policies if p.implements(hook)] for hook in POLICY_HOOKS}
 
@@ -165,6 +173,31 @@ class PolicyStack:
     def first_visit_reviewers(self) -> list:
         """Policies serving `first_visit_review`, in priority order."""
         return list(self._by_hook['first_visit_review'])
+
+
+    def metrics_of(self, visit_type: str) -> list:
+        """
+        The user-defined metrics of one visit type's reviews, in order.
+
+        Args:
+            visit_type (str): ``'follow_up_visit'`` or ``'first_visit'``.
+
+        Returns:
+            list: The metrics.
+        """
+        return [m for m in self.metrics if m.visit_type == visit_type]
+
+
+    @property
+    def follow_up_metrics(self) -> list:
+        """User-defined metrics of the follow-up negotiations, in order."""
+        return self.metrics_of('follow_up_visit')
+
+
+    @property
+    def first_visit_metrics(self) -> list:
+        """User-defined metrics of the first-visit reviews, in order."""
+        return self.metrics_of('first_visit')
     
 
     @property
@@ -180,8 +213,8 @@ class PolicyStack:
 
     def patient_fields(self, visit_type: Optional[str] = None) -> dict:
         """
-        Patient fields declared in `requires` by the policies serving the hooks of one visit type (`POLICY_VISIT_HOOKS`;
-        the follow-up ones with the metrics), or by all of them.
+        Patient fields declared in `requires` by the policies serving the hooks of one visit type (`POLICY_VISIT_HOOKS`)
+        and its metrics, or by all of them.
 
         Args:
             visit_type (Optional[str], optional): ``'follow_up_visit'`` or ``'first_visit'``; None for every policy and
@@ -194,7 +227,7 @@ class PolicyStack:
             readers = self.policies + self.metrics
         else:
             readers = [p for p in self.policies if any(p.implements(h) for h in POLICY_VISIT_HOOKS[visit_type])]
-            readers += self.metrics if visit_type == 'follow_up_visit' else []
+            readers += self.metrics_of(visit_type)
         required = {}
         for obj in readers:
             for f in sorted(_declared(obj, POLICY_REQUIRES_PATIENT_PREFIX)):
@@ -262,7 +295,7 @@ class PolicyStack:
         Returns:
             Decision: The decision, with `decided_by` set to the deciding policy's id.
         """
-        return self._review('follow_up_review', ctx, metric_ids={m.id for m in self.metrics})
+        return self._review('follow_up_review', ctx, metric_ids={m.id for m in self.follow_up_metrics})
 
 
     def first_visit_review(self, ctx: FirstVisitReviewContext) -> Decision:
@@ -276,7 +309,7 @@ class PolicyStack:
         Returns:
             Decision: The decision, with `decided_by` set to the deciding policy's id.
         """
-        return self._review('first_visit_review', ctx)
+        return self._review('first_visit_review', ctx, metric_ids={m.id for m in self.first_visit_metrics})
 
 
     def _review(self, hook: str, ctx: Union[ReviewContext, FirstVisitReviewContext], metric_ids: Iterable[str] = frozenset()) -> Decision:
@@ -305,7 +338,7 @@ class PolicyStack:
 
     def compute_metrics(self, ctx: ReviewContext) -> dict:
         """
-        Values of the user-defined metrics for one negotiation, in order.
+        Values of the follow-up user-defined metrics for one negotiation, in order.
 
         Each metric sees the built-in metrics and the user metrics computed before it.
 
@@ -315,8 +348,37 @@ class PolicyStack:
         Returns:
             dict: ``{metric id: value}`` (empty without metrics).
         """
+        return self._compute(self.follow_up_metrics, ctx)
+
+
+    def compute_first_visit_metrics(self, ctx: FirstVisitReviewContext) -> dict:
+        """
+        Values of the first-visit user-defined metrics for one review, in order.
+
+        Each metric sees the built-in first-visit metrics and the user metrics computed before it.
+
+        Args:
+            ctx (FirstVisitReviewContext): The review, with the built-in metrics in ``ctx.metrics``.
+
+        Returns:
+            dict: ``{metric id: value}`` (empty without metrics).
+        """
+        return self._compute(self.first_visit_metrics, ctx)
+
+
+    def _compute(self, metrics: list, ctx: Union[ReviewContext, FirstVisitReviewContext]) -> dict:
+        """
+        Values of some user-defined metrics for one review, each seeing those computed before it.
+
+        Args:
+            metrics (list): The metrics, in order.
+            ctx (Union[ReviewContext, FirstVisitReviewContext]): The review, with the built-in metrics.
+
+        Returns:
+            dict: ``{metric id: value}``.
+        """
         values = {}
-        for metric in self.metrics:
+        for metric in metrics:
             current = replace(ctx, metrics={**ctx.metrics.to_dict(), **values}) if values else ctx
             value = metric.compute(current.for_policy(metric))
             self._validate_metric_value(value, metric.id)
@@ -376,15 +438,17 @@ class PolicyStack:
 
     def describe_metrics(self) -> list:
         """
-        Run-metadata description of every user-defined metric, recorded under ``_metadata.metrics`` in the result files.
+        Run-metadata description of every user-defined metric, recorded in the result files under ``_metadata.metrics``
+        (follow-up) or ``_metadata.first_visit_metrics`` (first-visit).
 
         Returns:
-            list: One ``{'id', 'name', 'source', 'source_sha256', 'api_version', 'requires', 'params'}`` per metric.
+            list: One ``{'id', 'name', 'source', 'source_sha256', 'api_version', 'visit_type', 'requires', 'params'}``
+                  per metric.
         """
         return [
             _with_files({
                 'id': m.id, 'name': m.name, 'source': m.source, 
-                'source_sha256': m.source_sha256, 'api_version': m.api_version, 
+                'source_sha256': m.source_sha256, 'api_version': m.api_version, 'visit_type': m.visit_type,
                 'requires': list(m.requires), 'params': m.params()
             }) for m in self.metrics
         ]

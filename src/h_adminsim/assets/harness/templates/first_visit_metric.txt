@@ -1,0 +1,30 @@
+from dataclasses import dataclass
+from typing import $typing_imports
+
+from h_adminsim.policy import Metric, FirstVisitReviewContext
+
+
+
+@dataclass
+class $class_name(Metric):
+    """
+    TODO: What the metric measures and in which unit, in one or two sentences.$fields_doc
+    """
+    name: ClassVar[str] = $name
+    requires: ClassVar[tuple] = $requires
+    visit_type: ClassVar[str] = 'first_visit'$fields
+
+
+    def compute(self, ctx: FirstVisitReviewContext) -> Optional[float]:
+        """
+        The metric's value for one first-visit review.
+
+        Args:
+            ctx (FirstVisitReviewContext): The proposed and the earliest appointment, the built-in first-visit metrics
+                (and the first-visit user metrics listed before this one) and the patient.
+
+        Returns:
+            Optional[float]: The value (None when it does not apply).
+        """
+        # TODO: compute from ctx.schedules['preferred'] / ['hospital'] and the declared ctx.metrics / ctx.patient keys
+        return None

@@ -6,7 +6,8 @@ import importlib
 from typing import Optional, Union
 
 from h_adminsim.policy.builder import _config_paths, _resolve_file_source
-from h_adminsim.policy.registry import get_policy_class, registered_policies
+from h_adminsim.policy.metric import Metric
+from h_adminsim.policy.registry import get_metric_class, get_policy_class, registered_policies
 from h_adminsim.registry.errors import PolicyError
 from h_adminsim.registry.policy import POLICY_BUILTIN_PREFIX, POLICY_FILE_PREFIX, POLICY_HOOKS, POLICY_VISIT_HOOKS
 from h_adminsim.registry.harness import (
@@ -198,6 +199,53 @@ def _class_hooks(tree: ast.Module, class_name: str, seen: frozenset = frozenset(
 
 
 
+def _metric_visit_type(tree: ast.Module, class_name: str, seen: frozenset = frozenset()) -> Optional[str]:
+    """
+    The `visit_type` a metric class of a parsed file declares, itself or through its bases.
+
+    Args:
+        tree (ast.Module): The parsed file.
+        class_name (str): The class.
+        seen (frozenset, optional): Classes already on the inheritance path. Defaults to empty.
+
+    Returns:
+        Optional[str]: The visit type (`Metric`'s default when none declares one), or None if it cannot be told
+                       without importing (the class is missing, or a base is neither in the file nor `Metric`).
+    """
+    node = next((n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == class_name), None)
+    if node is None or class_name in seen:
+        return None
+    for n in node.body:
+        targets = n.targets if isinstance(n, ast.Assign) else [n.target] if isinstance(n, ast.AnnAssign) else []
+        if any(isinstance(t, ast.Name) and t.id == 'visit_type' for t in targets):
+            value = getattr(n, 'value', None)
+            return value.value if isinstance(value, ast.Constant) and isinstance(value.value, str) else None
+    for base in node.bases:
+        name = base.id if isinstance(base, ast.Name) else base.attr if isinstance(base, ast.Attribute) else None
+        if name is not None and any(isinstance(n, ast.ClassDef) and n.name == name for n in tree.body):
+            return _metric_visit_type(tree, name, seen | {class_name})
+        if name == 'Metric':
+            return Metric.visit_type
+    return None
+
+
+
+def _parse_source(source: str, base_dir: str, kind: str) -> tuple[Optional[ast.Module], str]:
+    """
+    The parsed file and class name of a ``file:`` source.
+
+    Raises:
+        PolicyError: If the source is malformed or its file is missing.
+    """
+    file, class_name = _resolve_file_source(source[len(POLICY_FILE_PREFIX):], base_dir, kind)
+    try:
+        with open(file) as f:
+            return ast.parse(f.read(), file), class_name
+    except (OSError, SyntaxError, ValueError):
+        return None, class_name    # loading reports it
+
+
+
 def _entry_hooks(source: str, base_dir: str) -> Optional[set]:
     """
     The hooks of one `policies:` entry's class, told without importing user code.
@@ -208,21 +256,31 @@ def _entry_hooks(source: str, base_dir: str) -> Optional[set]:
     if not source.startswith(POLICY_FILE_PREFIX):
         cls = get_policy_class(source[len(POLICY_BUILTIN_PREFIX):] if source.startswith(POLICY_BUILTIN_PREFIX) else source)
         return {h for h in POLICY_HOOKS if cls.implements(h)}
-    file, class_name = _resolve_file_source(source[len(POLICY_FILE_PREFIX):], base_dir, 'policy')
-    try:
-        with open(file) as f:
-            tree = ast.parse(f.read(), file)
-    except (OSError, SyntaxError, ValueError):
-        return None    # loading reports it
-    return _class_hooks(tree, class_name)
+    tree, class_name = _parse_source(source, base_dir, 'policy')
+    return _class_hooks(tree, class_name) if tree is not None else None
+
+
+
+def _entry_visit_type(source: str, base_dir: str) -> Optional[str]:
+    """
+    The visit type of one `metrics:` entry's class, told without importing user code.
+
+    Raises:
+        PolicyError: If a ``builtin:`` name is unknown, or a ``file:`` source is malformed or missing.
+    """
+    if not source.startswith(POLICY_FILE_PREFIX):
+        return get_metric_class(source[len(POLICY_BUILTIN_PREFIX):] if source.startswith(POLICY_BUILTIN_PREFIX) else source).visit_type
+    tree, class_name = _parse_source(source, base_dir, 'metric')
+    return _metric_visit_type(tree, class_name) if tree is not None else None
 
 
 
 def config_visit_types(path: Union[str, os.PathLike]) -> list[str]:
     """
     The visit types whose scheduling task may list a policy config (see `POLICY_CONFIG_TASK_KEYS`), told from the YAML
-    and the policies' code without importing it: those every listed policy has a hook of (`POLICY_VISIT_HOOKS`).
-    Metrics serve follow-ups only; a config with neither policies nor metrics (evaluations only) suits both.
+    and the classes' code without importing it: those every listed policy has a hook of (`POLICY_VISIT_HOOKS`) and
+    every listed metric serves (`Metric.visit_type`). A config with neither policies nor metrics (evaluations only)
+    suits both.
 
     Args:
         path (Union[str, os.PathLike]): A policy config file, or ``builtin:<name>``.
@@ -232,14 +290,16 @@ def config_visit_types(path: Union[str, os.PathLike]) -> list[str]:
                      source is malformed or missing.
 
     Returns:
-        list[str]: Visit types in `POLICY_VISIT_HOOKS` order; empty if the policies serve different visit types, or
-                   the hooks of one cannot be told (e.g. its class subclasses one from another file).
+        list[str]: Visit types in `POLICY_VISIT_HOOKS` order; empty if the policies and metrics serve different visit
+                   types, or what one serves cannot be told (e.g. its class subclasses one from another file).
     """
     path = _config_paths(path)[0]
     data = _read_yaml(path)
     types = list(POLICY_VISIT_HOOKS)
-    if data.get('metrics'):
-        types = [t for t in types if t == 'follow_up_visit']
+    for entry in data.get('metrics') or []:
+        source = entry.get('source') if isinstance(entry, dict) else None
+        visit_type = _entry_visit_type(source, os.path.dirname(path)) if isinstance(source, str) and source else None
+        types = [t for t in types if t == visit_type]
     for entry in data.get('policies') or []:
         source = entry.get('source') if isinstance(entry, dict) else None
         hooks = _entry_hooks(source, os.path.dirname(path)) if isinstance(source, str) and source else None

@@ -8,7 +8,7 @@ from h_adminsim.registry.harness import (
     HARNESS_TEMPLATE_DIR,
     HARNESS_HOOK_TEMPLATES,
     HARNESS_POLICY_TEMPLATE,
-    HARNESS_METRIC_TEMPLATE,
+    HARNESS_METRIC_TEMPLATES,
     HARNESS_EVALUATION_TEMPLATE,
 )
 from h_adminsim.registry.policy import (
@@ -180,10 +180,12 @@ def metric_template(class_name: str,
                     name: Optional[str] = None,
                     requires: Iterable[str] = (),
                     params: Optional[dict] = None,
-                    file_name: Optional[str] = None) -> dict:
+                    file_name: Optional[str] = None,
+                    visit_type: str = 'follow_up_visit') -> dict:
     """
-    A user-defined metric skeleton (`Metric`, computed from a `ReviewContext`) and the policy config that lists it under
-    ``metrics:``. Policies read its value as ``ctx.metrics[<name>]`` after declaring ``'metric.<name>'``.
+    A user-defined metric skeleton (`Metric`, computed from the review context of its visit type) and the policy config
+    that lists it under ``metrics:``. Review policies of that visit type read its value as ``ctx.metrics[<name>]`` after
+    declaring ``'metric.<name>'``.
 
     Args:
         class_name (str): The metric class name (e.g. ``'TestDaySpread'``).
@@ -195,15 +197,22 @@ def metric_template(class_name: str,
                                            None.
         file_name (Optional[str], optional): The Python file name used in the config's source. Defaults to
                                              ``<name>_metric.py`` (a file of its own, next to the policy reading it).
+        visit_type (str, optional): The reviews it serves: ``'follow_up_visit'`` (a `ReviewContext`) or
+                                    ``'first_visit'`` (a `FirstVisitReviewContext`). Defaults to 'follow_up_visit'.
+
+    Raises:
+        ValueError: If `visit_type` is unknown.
 
     Returns:
         dict: ``{'file_name', 'code', 'config'}`` (the Python source and the config YAML text).
     """
+    if visit_type not in HARNESS_METRIC_TEMPLATES:
+        raise ValueError(f"`visit_type` must be one of {list(HARNESS_METRIC_TEMPLATES)}, got {visit_type!r}")
     name = name or _snake_case(class_name)
     requires, params = list(requires), dict(params or {})
     _check_names(class_name, name, requires, params)
     file_name = file_name or f"{name}_metric.py"
-    code = Template(_template(HARNESS_METRIC_TEMPLATE)).substitute(
+    code = Template(_template(HARNESS_METRIC_TEMPLATES[visit_type])).substitute(
         typing_imports='ClassVar, Optional', class_name=class_name, name=repr(name), **_class_parts(requires, params),
     )
     return {'file_name': file_name, 'code': code, 'config': _config('metrics', name, file_name, class_name, params)}

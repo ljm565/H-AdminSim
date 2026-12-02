@@ -512,14 +512,15 @@ class Simulator:
     def _collect_metadata(self, environment: HospitalEnvironment) -> dict:
         """
         Run metadata for the result files: the device operating window, the follow-up policies (``policies``) and
-        metrics, the first-visit policies (``first_visit_policies``) and the evaluations of both tasks' configs (each
-        None without the task). Values are cast to built-in types.
+        metrics, the first-visit policies (``first_visit_policies``) and metrics (``first_visit_metrics``), and the
+        evaluations of both tasks' configs (each None without the task). Values are cast to built-in types.
 
         Args:
             environment (HospitalEnvironment): The run's environment (operating window).
 
         Returns:
-            dict: ``{'start_hour', 'end_hour', 'time_unit', 'policies', 'metrics', 'first_visit_policies', 'evaluations'}``.
+            dict: ``{'start_hour', 'end_hour', 'time_unit', 'policies', 'metrics', 'first_visit_policies',
+                  'first_visit_metrics', 'evaluations'}``.
         """
         metadata = {
             'start_hour': environment._START_HOUR,
@@ -528,6 +529,7 @@ class Simulator:
             'policies': None,
             'metrics': None,
             'first_visit_policies': None,
+            'first_visit_metrics': None,
             'evaluations': None,
         }
         follow_up = getattr(self.task.get('follow_up_visit_scheduling'), 'policies', None)
@@ -537,6 +539,7 @@ class Simulator:
             metadata['metrics'] = follow_up.describe_metrics()
         if first_visit is not None:
             metadata['first_visit_policies'] = first_visit.describe()
+            metadata['first_visit_metrics'] = first_visit.describe_metrics()
         evaluations = [e for stack in (follow_up, first_visit) if stack is not None for e in stack.describe_evaluations()]
         if follow_up is not None or first_visit is not None:
             metadata['evaluations'] = [e for i, e in enumerate(evaluations) if e not in evaluations[:i]]   # one listed for both tasks once

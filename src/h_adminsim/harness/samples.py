@@ -1,15 +1,20 @@
 import os
+import re
 import json
 import time
 import random
 import hashlib
-from typing import Optional
+from typing import Callable, Optional
 from datetime import timedelta
 
 from h_adminsim import __version__
 from h_adminsim.registry.harness import (
     HARNESS_SAMPLES_FILE,
     HARNESS_SAMPLES_VERSION,
+    HARNESS_SAMPLE_ADVANCE_BOUNDS,
+    HARNESS_SAMPLE_FIRST_VISIT_MAX,
+    HARNESS_FIRST_VISIT_SAMPLES_FILE,
+    HARNESS_SAMPLE_FIRST_VISIT_PER_KIND,
     HARNESS_SAMPLE_BUSY_LOADS,
     HARNESS_SAMPLE_REVIEW_MAX,
     HARNESS_SAMPLE_TIME_BUDGET_S,
@@ -20,19 +25,21 @@ from h_adminsim.registry.harness import (
 from h_adminsim.tools.scheduling_rule import SchedulingRule
 from h_adminsim.environment.hospital import HospitalEnvironment
 from h_adminsim.tools.negotiation_metrics import NegotiationMetrics
-from h_adminsim.policy.context import RestrictContext, ReviewContext
+from h_adminsim.policy.context import RestrictContext, ReviewContext, FirstVisitReviewContext
 from h_adminsim.simulation.opfu_scheduling_simulation import OPFUSchedulingSimulation
+from h_adminsim.simulation.opfv_scheduling_simulation import OPFVSchedulingSimulation
 from h_adminsim.registry.policy import POLICY_BUILTIN_METRIC_IDS
 from h_adminsim.utils import log
 from h_adminsim.utils.filesys_utils import get_files, json_load
-from h_adminsim.utils.policy_utils import followup_patient_records
+from h_adminsim.utils.policy_utils import followup_patient_records, first_visit_patient_records
 from h_adminsim.utils.common_utils import encode_non_finite, decode_non_finite, str_to_datetime
 
 
 # Scheduling objective the staff books for each preference (`indifferent` patients get the earliest results)
 _SCHEDULING_MODE = {'visit_min': 'visit_min', 'stay_min': 'stay_min', 'throughput_max': 'throughput_max'}
-_MEMO: dict = {}       # digest -> samples built in this process
+_MEMO: dict = {}       # (digest, cache file name) -> samples built in this process
 _DIGESTS: dict = {}    # (file, mtime, size) stamps -> digest
+_ISO_DATE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 
 
 
@@ -232,6 +239,199 @@ def build_sample_contexts(agent_data_path: str,
 
 
 
+def _advance_kind(metrics: dict) -> str:
+    """
+    Kind of how much earlier the department's earliest appointment is than the proposal.
+
+    Args:
+        metrics (dict): The built-in first-visit metrics.
+
+    Returns:
+        str: ``'same'`` (the proposal itself), or the band of ``advance_days`` (`HARNESS_SAMPLE_ADVANCE_BOUNDS`), e.g.
+             ``'<1d'``, ``'<7d'``, ``'>=7d'``.
+    """
+    if metrics['same_slot']:
+        return 'same'
+    for bound in HARNESS_SAMPLE_ADVANCE_BOUNDS:
+        if metrics['advance_days'] < bound:
+            return f"<{bound:g}d"
+    return f">={HARNESS_SAMPLE_ADVANCE_BOUNDS[-1]:g}d"
+
+
+
+def _first_visit_context(data: dict, env: HospitalEnvironment, gt: dict, preference: str, record: dict,
+                         departments: dict) -> Optional[FirstVisitReviewContext]:
+    """
+    The review context of one first-visit patient's doctor or date preference, as the simulator builds it when the staff
+    books that preference with the scheduling tool at the simulation start: the proposal (the preferred doctor's
+    earliest appointment, or the earliest one from the date asked for), the department's earliest appointment and the
+    built-in first-visit metrics.
+
+    Args:
+        data (dict): The hospital's agent data.
+        env (HospitalEnvironment): The hospital environment at the simulation start.
+        gt (dict): The patient's ground-truth entry.
+        preference (str): ``'doctor'`` or ``'date'``.
+        record (dict): The patient record (`ctx.patient`).
+        departments (dict): Cache of each department's doctor schedules, filled here.
+
+    Returns:
+        Optional[FirstVisitReviewContext]: The context, or None if the preference cannot be booked (an unknown doctor
+                                           or date, no opening).
+    """
+    department = gt.get('department')
+    department = department[0] if isinstance(department, list) and department else department
+    if department not in departments:
+        departments[department] = env.get_doctor_schedule(department, doctor_information=data['doctor'])
+    doctors = departments[department]
+    rule = SchedulingRule(data['metadata'], data['department'], env)
+    if preference == 'doctor':
+        preferred_doctor, valid_from = gt.get('attending_physician'), None
+        if preferred_doctor not in (doctors.get('doctor') or {}):
+            return None
+        candidates = rule.physician_filter(doctors, preferred_doctor)
+    else:
+        preferred_doctor, valid_from = None, gt.get('valid_from')
+        if not (isinstance(valid_from, str) and _ISO_DATE.match(valid_from)):
+            return None
+        candidates = rule.date_filter(doctors, valid_from)
+    if not candidates:
+        return None
+    doctor, start = min((c.split(';;;') for c in candidates), key=lambda c: (str_to_datetime(c[1]), c[0]))
+    proposal = OPFVSchedulingSimulation.postprocessing('tool_calling', {'doctor': [doctor], 'schedule': [start]}, doctors)
+    asap = OPFVSchedulingSimulation.earliest_appointment(rule, doctors, doctor)
+    if asap is None:
+        return None
+    P, T = (OPFVSchedulingSimulation.appointment(proposal, env._utc_offset),
+            OPFVSchedulingSimulation.appointment(asap, env._utc_offset))
+    metrics = OPFVSchedulingSimulation.review_metrics(preference, P, T, preferred_doctor, valid_from)
+    return FirstVisitReviewContext(preference=preference, metrics=metrics, patient=record,
+                                   schedules={'preferred': P, 'hospital': T})
+
+
+
+def build_first_visit_contexts(agent_data_path: str,
+                               per_kind: int = HARNESS_SAMPLE_FIRST_VISIT_PER_KIND,
+                               max_samples: int = HARNESS_SAMPLE_FIRST_VISIT_MAX,
+                               time_budget_s: float = HARNESS_SAMPLE_TIME_BUDGET_S,
+                               seed: int = 0) -> list[FirstVisitReviewContext]:
+    """
+    First-visit smoke-test inputs built from agent data with the simulator's scheduling rule and metrics (no LLM): one
+    `first_visit_review` context per sampled (patient, preference), for the patients asking for a doctor or a date.
+
+    Contexts are spread over (preference, urgency, advance kind) as in `build_sample_contexts`: patients are taken in
+    a seeded random order, one (preference, urgency) group at a time in turn, and kept while their advance kind
+    (`_advance_kind`) has fewer than `per_kind` samples. It stops at `max_samples`, when every group is filled or
+    exhausted, or at the time budget.
+
+    Args:
+        agent_data_path (str): An agent data JSON file, or a directory of them.
+        per_kind (int, optional): Samples per (preference, urgency, advance kind). Defaults to
+                                  `HARNESS_SAMPLE_FIRST_VISIT_PER_KIND`.
+        max_samples (int, optional): Most samples. Defaults to `HARNESS_SAMPLE_FIRST_VISIT_MAX`.
+        time_budget_s (float, optional): Wall-clock budget. Defaults to `HARNESS_SAMPLE_TIME_BUDGET_S`.
+        seed (int, optional): Seed of the patient order. Defaults to 0.
+
+    Returns:
+        list[FirstVisitReviewContext]: The contexts.
+    """
+    rng = random.Random(seed)
+    groups = {}
+    for path in _agent_data_files(agent_data_path):
+        data = json_load(path)
+        records = first_visit_patient_records(data)
+        if not records:
+            continue
+        hospital = (data, HospitalEnvironment(data), {})
+        for gt, _ in data.get('agent_data') or []:
+            record = records.get(gt.get('patient'))
+            if gt.get('visit_type') != 'first_visit' or record is None:
+                continue
+            preferences = gt.get('preference') or []
+            for preference in dict.fromkeys(preferences if isinstance(preferences, list) else [preferences]):
+                if preference in OPFVSchedulingSimulation.REVIEWED_PREFERENCES:
+                    groups.setdefault((preference, record.get('urgency')), []).append((hospital, gt, preference, record))
+    for members in groups.values():
+        rng.shuffle(members)
+
+    kinds = ('same', *(f"<{b:g}d" for b in HARNESS_SAMPLE_ADVANCE_BOUNDS), f">={HARNESS_SAMPLE_ADVANCE_BOUNDS[-1]:g}d")
+    samples, filled, start = [], {}, time.time()
+    while groups and len(samples) < max_samples and time.time() - start < time_budget_s:
+        for key in sorted(groups, key=str):     # one patient per group per round
+            members = groups[key]
+            if not members or all(filled.get((*key, k), 0) >= per_kind for k in kinds):
+                del groups[key]
+                continue
+            (data, env, departments), gt, preference, record = members.pop()
+            try:
+                ctx = _first_visit_context(data, env, gt, preference, record, departments)
+            except Exception as e:
+                log(f"Skipped a first-visit sample patient ({type(e).__name__}: {e})", level='warning')
+                continue
+            kind = (*key, _advance_kind(ctx.metrics.to_dict())) if ctx else None
+            if ctx and filled.get(kind, 0) < per_kind:
+                filled[kind] = filled.get(kind, 0) + 1
+                samples.append(ctx)
+            if len(samples) >= max_samples or time.time() - start >= time_budget_s:
+                break
+    return samples
+
+
+
+def _cached(agent_data_path: str, cache_dir: Optional[str], file_name: str, build: Callable[[], dict]) -> dict:
+    """
+    Samples of agent data built once (`build`), then reused from memory and, with `cache_dir`, from
+    ``<cache_dir>/<file_name>`` (rebuilt when the data or the package version changes).
+
+    Args:
+        agent_data_path (str): An agent data JSON file, or a directory of them.
+        cache_dir (Optional[str]): Directory of the cache file. None keeps them in memory only.
+        file_name (str): The cache file name.
+        build (Callable[[], dict]): Builds the samples as a JSON-serializable dict (non-finite numbers encoded).
+
+    Returns:
+        dict: The stored samples, with ``digest`` and ``source``.
+    """
+    digest = agent_data_digest(agent_data_path)
+    cache = os.path.join(cache_dir, file_name) if cache_dir else None
+    cached = None
+    if cache and os.path.isfile(cache):
+        with open(cache) as f:
+            cached = json.load(f)
+        if cached.get('digest') != digest:
+            cached = None           # built from other data or another package version
+    stored = _MEMO.get((digest, file_name)) or cached
+    if stored is None:
+        log(f"Building smoke-test samples ({file_name}) from {agent_data_path} ...")
+        stored = {'digest': digest, 'source': os.path.abspath(agent_data_path), **build()}
+    if cache and cached is None:
+        os.makedirs(cache_dir, exist_ok=True)
+        with open(cache, 'w') as f:
+            json.dump(stored, f, indent=4, ensure_ascii=False, allow_nan=False)   # readable; inf already stored as 'inf'
+    _MEMO[(digest, file_name)] = stored
+    return stored
+
+
+
+def first_visit_sample_contexts(agent_data_path: str, cache_dir: Optional[str] = None) -> list[FirstVisitReviewContext]:
+    """
+    The first-visit smoke-test inputs for agent data: built once per data (`build_first_visit_contexts`), then reused
+    from memory and, with `cache_dir`, from ``<cache_dir>/first_visit_samples.json``.
+
+    Args:
+        agent_data_path (str): An agent data JSON file, or a directory of them.
+        cache_dir (Optional[str], optional): Directory of the cache file (e.g. the policy directory). Defaults to None.
+
+    Returns:
+        list[FirstVisitReviewContext]: The `first_visit_review` contexts.
+    """
+    stored = _cached(agent_data_path, cache_dir, HARNESS_FIRST_VISIT_SAMPLES_FILE, lambda: encode_non_finite(
+        {'first_visit_review': [c.to_dict() for c in build_first_visit_contexts(agent_data_path)]}))
+    return [FirstVisitReviewContext.from_dict({**c, 'metrics': decode_non_finite(c['metrics'])})
+            for c in stored['first_visit_review']]
+
+
+
 def sample_contexts(agent_data_path: str, cache_dir: Optional[str] = None) -> tuple[list[ReviewContext], list[RestrictContext]]:
     """
     The smoke-test inputs for agent data: built once per data (`build_sample_contexts`), then reused from memory and, with
@@ -244,24 +444,10 @@ def sample_contexts(agent_data_path: str, cache_dir: Optional[str] = None) -> tu
     Returns:
         tuple[list[ReviewContext], list[RestrictContext]]: The review and restrict contexts.
     """
-    digest = agent_data_digest(agent_data_path)
-    cache = os.path.join(cache_dir, HARNESS_SAMPLES_FILE) if cache_dir else None
-    cached = None
-    if cache and os.path.isfile(cache):
-        with open(cache) as f:
-            cached = json.load(f)
-        if cached.get('digest') != digest:
-            cached = None           # built from other data or another package version
-    stored = _MEMO.get(digest) or cached
-    if stored is None:
-        log(f"Building smoke-test samples from {agent_data_path} ...")
+    def build() -> dict:
         review, restrict = build_sample_contexts(agent_data_path)
-        stored = encode_non_finite({'digest': digest, 'source': os.path.abspath(agent_data_path),
-                                    'review': [c.to_dict() for c in review], 'restrict': [c.to_dict() for c in restrict]})
-    if cache and cached is None:
-        os.makedirs(cache_dir, exist_ok=True)
-        with open(cache, 'w') as f:
-            json.dump(stored, f, indent=4, ensure_ascii=False, allow_nan=False)   # readable; inf already stored as 'inf'
-    _MEMO[digest] = stored
+        return encode_non_finite({'review': [c.to_dict() for c in review], 'restrict': [c.to_dict() for c in restrict]})
+
+    stored = _cached(agent_data_path, cache_dir, HARNESS_SAMPLES_FILE, build)
     return ([ReviewContext.from_dict({**c, 'metrics': decode_non_finite(c['metrics'])}) for c in stored['review']],
             [RestrictContext.from_dict(c) for c in stored['restrict']])

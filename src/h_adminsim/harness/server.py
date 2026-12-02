@@ -31,7 +31,7 @@ from h_adminsim.harness.schemas import (
     EvaluationTemplateRequest,
 )
 from h_adminsim.harness.data import describe_data
-from h_adminsim.harness.samples import sample_contexts
+from h_adminsim.harness.samples import sample_contexts, first_visit_sample_contexts
 from h_adminsim.harness.prompts import bundled_prompt_files
 from h_adminsim.harness.validate import validate_policy, validate_config
 from h_adminsim.harness.spec import policy_api_spec, system_prompt, bundled_policy_dir
@@ -197,7 +197,7 @@ def create_app(agent_data_path: str,
             dict: ``{'file_name', 'code', 'config'}``.
         """
         try:
-            return metric_template(body.class_name, requires=body.requires, params=body.params)
+            return metric_template(body.class_name, requires=body.requires, params=body.params, visit_type=body.visit_type)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -307,8 +307,10 @@ def main() -> None:
         print(f"WARNING: no API key while listening on {args.host}; anyone who can reach it can write policy files.")
     
     app = create_app(args.agent_data, args.policy_dir, args.reference_dir, args.api_key)
-    review, restrict = sample_contexts(os.path.abspath(args.agent_data), os.path.abspath(args.policy_dir))   # build once
-    print(f"Smoke-test samples ready: {len(review)} review, {len(restrict)} restrict contexts.")
+    agent_data, policy_dir = os.path.abspath(args.agent_data), os.path.abspath(args.policy_dir)
+    review, restrict = sample_contexts(agent_data, policy_dir)   # build once
+    first_visit = first_visit_sample_contexts(agent_data, policy_dir)
+    print(f"Smoke-test samples ready: {len(review)} review, {len(restrict)} restrict, {len(first_visit)} first-visit contexts.")
     uvicorn.run(app, host=args.host, port=args.port)
 
 

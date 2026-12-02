@@ -32,9 +32,9 @@ from h_adminsim.policy.context import RestrictContext, ReviewContext, FirstVisit
 from h_adminsim.policy.registry import registered_policies
 from h_adminsim.policy.builder import builtin_policy_config_dir, load_policy_config
 from h_adminsim.tools.negotiation_metrics import NegotiationMetrics
-from h_adminsim.harness.samples import sample_contexts
+from h_adminsim.harness.samples import sample_contexts, first_visit_sample_contexts
 from h_adminsim.harness.prompts import prompt_contract
-from h_adminsim.harness.validate import load_patient_records, _operating_window, _sample_booking
+from h_adminsim.harness.validate import load_patient_records, _operating_window, _sample_booking, _sample_first_visit_booking
 from h_adminsim.utils.policy_utils import available_patient_fields
 
 _IMPORT_LINE = ("from h_adminsim.policy import Policy, Decision, PolicyError, RestrictContext, ReviewContext, "
@@ -155,8 +155,11 @@ def _rules() -> list[str]:
         f"`follow_up_review` and `first_visit_review` return a `Decision` or None to abstain. A non-`keep` decision "
         f"books the hook's objective ({POLICY_SUPPORTED_OBJECTIVES[0]} on follow-up, {POLICY_FIRST_VISIT_OBJECTIVES[0]} "
         f"on first-visit) unless it names one; `negotiate` needs an existing prompt file.",
-        "The smoke test covers the follow-up hooks only: a `first_visit_review` hook is checked for its definition and "
-        "then needs a test simulation.",
+        "The smoke test runs each hook on samples of its visit type: follow-up samples (a patient's preferred test "
+        "schedule against `throughput_max`) and first-visit samples (a patient's doctor or date proposal against the "
+        "department's earliest appointment), both built from the agent data at the simulation start.",
+        "A user metric (`Metric`) serves the reviews of its `visit_type` (`'follow_up_visit'` by default, "
+        "`'first_visit'` for `first_visit_review`); list it in a config of that task, with the policies reading it.",
         f"A decision's `record` keys may not reuse {sorted(POLICY_RESERVED_RECORD_KEYS)} or user metric ids.",
         f"Files a policy reads (e.g. its own negotiation prompt) are declared under `assets:` in its config and passed "
         f"as parameter values `'{POLICY_ASSET_PREFIX}<id>'` (resolved to the file path; copied into each run). A "
@@ -169,6 +172,26 @@ def _rules() -> list[str]:
         f"`.format` (use f-strings), and `getattr` / `hasattr` with a computed name except on `self` (for a mapping use "
         f"`.get(key)`). The validation refuses such code (`unsafe_code`) before running it.",
     ]
+
+
+
+def _first_visit_booking_example(agent_data_path: str, sample_dir: str) -> Optional[dict]:
+    """
+    One first-visit booking as `RunData.first_visit_bookings` holds it, made from the first first-visit smoke-test
+    sample (built or cached in `sample_dir`).
+
+    Args:
+        agent_data_path (str): Agent data the samples are built from.
+        sample_dir (str): Directory caching the samples (see `first_visit_sample_contexts`).
+
+    Returns:
+        Optional[dict]: The booking, or None without samples.
+    """
+    try:
+        samples = first_visit_sample_contexts(agent_data_path, sample_dir)
+    except Exception:
+        return None
+    return _sample_first_visit_booking(samples[0], {}, Decision.keep(), 'none') if samples else None
 
 
 
@@ -226,8 +249,9 @@ def policy_api_spec(agent_data_path: Optional[str] = None,
 
     if agent_data_path:
         records, origin = load_patient_records(agent_data_path), f"agent data {agent_data_path}"
+        first_visit_records = load_patient_records(agent_data_path, 'first_visit')
     else:
-        records, origin = [], 'no agent data given (see `describe_data`)'
+        records, first_visit_records, origin = [], [], 'no agent data given (see `describe_data`)'
 
     spec = {
         'api_version': POLICY_CONFIG_API_VERSION,
@@ -262,15 +286,20 @@ def policy_api_spec(agent_data_path: Optional[str] = None,
             'builtin_metric_docs': {m: inspect.getdoc(getattr(NegotiationMetrics, _METRIC_PROPERTIES[m])) or ''
                                     for m in sorted(POLICY_BUILTIN_METRIC_IDS)},
             'patient_fields': sorted(available_patient_fields(records)),
+            'first_visit_patient_fields': sorted(available_patient_fields(first_visit_records)),
             'patient_fields_origin': origin,
             'patient_example': records[0] if records else None,
+            'first_visit_patient_example': first_visit_records[0] if first_visit_records else None,
             'patient_view': inspect.getdoc(PatientView),
             'metric_view': inspect.getdoc(MetricView),
         },
         'metric': {'doc': inspect.getdoc(Metric), 'compute': _method(Metric, 'compute')},
         'evaluation': {'doc': inspect.getdoc(Evaluation), 'evaluate': _method(Evaluation, 'evaluate'),
                        'run_data': inspect.getdoc(RunData), 'bookings': inspect.getdoc(RunData.bookings),
-                       'booking_example': _booking_example(agent_data_path, sample_dir) if agent_data_path and sample_dir else None},
+                       'first_visit_bookings': inspect.getdoc(RunData.first_visit_bookings),
+                       'booking_example': _booking_example(agent_data_path, sample_dir) if agent_data_path and sample_dir and records else None,
+                       'first_visit_booking_example': _first_visit_booking_example(agent_data_path, sample_dir)
+                       if agent_data_path and sample_dir and first_visit_records else None},
         'config_format': _config_format(),
         'negotiation_prompts': prompt_contract(),
         'builtin_policies': [
@@ -343,7 +372,8 @@ def _to_markdown(spec: dict) -> str:
 
     r = spec['requires']
     out += ["## `requires`",
-            f"- Patient fields (`{r['patient_prefix']}<field>`), from {r['patient_fields_origin']}: {r['patient_fields']}",
+            f"- Patient fields (`{r['patient_prefix']}<field>`), from {r['patient_fields_origin']}: follow-up "
+            f"{r['patient_fields']}; first-visit {r['first_visit_patient_fields']}",
             f"- Built-in metrics (`{r['metric_prefix']}<id>`): follow-up {r['builtin_metrics']}, first-visit "
             f"{r['first_visit_metrics']} (see `FirstVisitReviewContext`)", "",
             "### Built-in metrics", r['metrics_overview'], ""]
@@ -351,17 +381,24 @@ def _to_markdown(spec: dict) -> str:
     out += ["",
             "### `ctx.patient`", r['patient_view'], "", "### `ctx.metrics`", r['metric_view'], ""]
     if r['patient_example'] is not None:
-        out += ["Example patient record:"] + _code(_json(r['patient_example']), 'json') + [""]
+        out += ["Example follow-up patient record:"] + _code(_json(r['patient_example']), 'json') + [""]
+    if r['first_visit_patient_example'] is not None:
+        out += ["Example first-visit patient record:"] + _code(_json(r['first_visit_patient_example']), 'json') + [""]
 
     out += ["## User-defined metrics (`Metric`)", spec['metric']['doc'], ""]
     out += _code(f"def {spec['metric']['compute']['signature']}: ...") + [spec['metric']['compute']['doc'], ""]
     e = spec['evaluation']
     out += ["## User-defined evaluations (`Evaluation`)", e['doc'], ""] + _code(f"def {e['evaluate']['signature']}: ...")
-    out += [e['evaluate']['doc'], "", "### `RunData`", e['run_data'], "", "`RunData.bookings`: " + e['bookings'], ""]
+    out += [e['evaluate']['doc'], "", "### `RunData`", e['run_data'], "", "`RunData.bookings`: " + e['bookings'], "",
+            "`RunData.first_visit_bookings`: " + e['first_visit_bookings'], ""]
     if e['booking_example'] is not None:
-        out += ["Example booking (cut short; `negotiation_metrics` also holds `_P` / `_T`, the two schedules compared, "
-                "and the user metrics and decision record of the run's policies):"]
+        out += ["Example follow-up booking (cut short; `negotiation_metrics` also holds `_P` / `_T`, the two schedules "
+                "compared, and the user metrics and decision record of the run's policies):"]
         out += _code(_json(e['booking_example']), 'json') + [""]
+    if e['first_visit_booking_example'] is not None:
+        out += ["Example first-visit booking (`negotiation_metrics` also holds the first-visit user metrics and decision "
+                "record of the run's policies):"]
+        out += _code(_json(e['first_visit_booking_example']), 'json') + [""]
     out += ["## Policy config file"] + _code(spec['config_format'], 'yaml') + [""]
     out += ["## Negotiation prompts"] + [f"- {r}" for r in spec['negotiation_prompts']] + [""]
 

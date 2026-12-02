@@ -19,6 +19,9 @@ class TemplateRequest(BaseModel):
 
 class MetricTemplateRequest(BaseModel):
     class_name: str = Field(..., description="Metric class name, e.g. 'TestDaySpread'.")
+    visit_type: str = Field('follow_up_visit', description="The reviews it serves: 'follow_up_visit' (a follow-up "
+                                                            "negotiation's ReviewContext) or 'first_visit' (a first-visit "
+                                                            "review's FirstVisitReviewContext).")
     requires: list[str] = Field([], description="What `compute` reads: 'patient.<field>' / 'metric.<id>'.")
     params: dict[str, Any] = Field({}, description='Parameters with default values (bool, int, float or str).')
 

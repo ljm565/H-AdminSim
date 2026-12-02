@@ -544,8 +544,8 @@ def load_policy_config(paths: Optional[Union[str, os.PathLike, list]] = None, vi
             or a list of them in priority order. None (or an empty list) builds `default_policies()` (for first
             visits: no policy). Defaults to None.
         visit_type (Optional[str], optional): ``'first_visit'`` or ``'follow_up_visit'``: the task the configs are
-            listed for (`POLICY_CONFIG_TASK_KEYS`), whose hooks every policy must implement; metrics serve follow-ups
-            only. None loads them as they are. Defaults to None.
+            listed for (`POLICY_CONFIG_TASK_KEYS`), whose hooks every policy must implement and whose reviews every
+            metric must serve (`Metric.visit_type`). None loads them as they are. Defaults to None.
 
     Raises:
         PolicyError: If a file is missing (or not a shipped ``builtin:`` config) or is not valid YAML, or a policy (or
@@ -571,9 +571,10 @@ def load_policy_config(paths: Optional[Union[str, os.PathLike, list]] = None, vi
         if stray:
             raise PolicyError(colorstr("red", f"`{key}` lists policies without a {visit_type.replace('_', '-')} hook "
                                               f"({', '.join(hooks)}): {stray}; list them for the task they serve."))
-        if metrics and visit_type == 'first_visit':
-            raise PolicyError(colorstr("red", f"`{key}` lists metrics {[m.id for m in metrics]}, which serve follow-up "
-                                              f"negotiations only; list their config under `{POLICY_CONFIG_TASK_KEYS['follow_up_visit']}`."))
+        stray = [m.id for m in metrics if m.visit_type != visit_type]
+        if stray:
+            raise PolicyError(colorstr("red", f"`{key}` lists metrics of another visit type's reviews: {stray} (see "
+                                              f"`Metric.visit_type`); list them for the task they serve."))
     return PolicyStack(policies, metrics=metrics, evaluations=evaluations)
 
 

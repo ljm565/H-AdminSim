@@ -18,13 +18,15 @@ class $class_name(Evaluation):
         Evaluate one finished run.
 
         Args:
-            run (RunData): The run: `run.bookings` (each booking's patient, urgency, preference, booked tests and
-                `negotiation_metrics`), `run.patients` (patient records by name), `run.records` and `run.metadata`.
+            run (RunData): The run: `run.bookings` (each follow-up booking's patient, urgency, preference, booked tests
+                and `negotiation_metrics`) and `run.patients`, `run.first_visit_bookings` (each first-visit booking's
+                doctor, date, schedule and `negotiation_metrics`) and `run.first_visit_patients` (patient records by
+                name), `run.records` / `run.first_visit_records` and `run.metadata`.
 
         Returns:
             dict: JSON-serializable results, in the result format of `Evaluation` (numbers, {label: number},
                   lists of numbers, lists of records; None for what cannot be computed, e.g. a group without bookings).
         """
-        bookings = run.bookings
+        bookings = run.bookings     # first visits: run.first_visit_bookings, run.first_visit_patients
         # TODO: compute what the evaluation checks from the bookings (and run.patients.get(b['patient']))
         return {'bookings': len(bookings)}

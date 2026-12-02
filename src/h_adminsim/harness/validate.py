@@ -14,6 +14,7 @@ from h_adminsim.registry.errors import PolicyError, PolicyCompositionError, Poli
 from h_adminsim.registry.harness import HARNESS_MAX_PATIENT_VARIANTS
 from h_adminsim.registry.policy import (
     POLICY_HOOKS,
+    POLICY_VISIT_HOOKS,
     POLICY_FILE_PREFIX,
     POLICY_REQUIRES_METRIC_PREFIX,
     POLICY_ASSET_PREFIX,
@@ -22,13 +23,13 @@ from h_adminsim.registry.policy import (
 )
 from h_adminsim.policy.base import Policy, Decision
 from h_adminsim.policy.builder import build_policy, load_policy_config
-from h_adminsim.policy.context import ReviewContext
+from h_adminsim.policy.context import ReviewContext, FirstVisitReviewContext
 from h_adminsim.policy.stack import PolicyStack
 from h_adminsim.policy.evaluation import RunData, capacity_table, evaluation_value_kind
 from h_adminsim.harness.report import Report, plain_text, summarize_values
 from h_adminsim.harness.prompts import check_negotiation_prompt
 from h_adminsim.harness.code_check import check_code, config_code_issues
-from h_adminsim.harness.samples import sample_contexts, agent_data_digest
+from h_adminsim.harness.samples import sample_contexts, first_visit_sample_contexts, agent_data_digest
 from h_adminsim.utils.common_utils import str_to_datetime
 from h_adminsim.utils.filesys_utils import get_files, json_load
 from h_adminsim.utils.policy_utils import first_visit_patient_records, followup_patient_records, available_patient_fields, thaw
@@ -262,7 +263,7 @@ def _never_active_message(policy_id: str, hook: str, samples: int, ranges: Optio
 
     Args:
         policy_id (str): The policy id.
-        hook (str): ``'follow_up_restrict'`` or ``'follow_up_review'``.
+        hook (str): ``'follow_up_restrict'``, ``'follow_up_review'`` or ``'first_visit_review'``.
         samples (int): Number of samples.
         ranges (Optional[dict], optional): ``{metric id: summarize_values(...)}`` of the metrics the policy reads, over
                                            the samples. Defaults to None.
@@ -273,7 +274,7 @@ def _never_active_message(policy_id: str, hook: str, samples: int, ranges: Optio
         str: The message.
     """
     what = (f"`{policy_id}`.follow_up_restrict blocked no (test_code, date) pair in any of the {samples} samples" if hook == 'follow_up_restrict'
-            else f"`{policy_id}`.follow_up_review abstained (returned None) in all {samples} samples")
+            else f"`{policy_id}`.{hook} abstained (returned None) in all {samples} samples")
     text = what + '.'
     if ranges:
         text += f" In the samples, {', '.join(_range_text(m, v) for m, v in ranges.items())}."
@@ -288,19 +289,20 @@ def _never_active_message(policy_id: str, hook: str, samples: int, ranges: Optio
 
 
 
-def _decision(policy: Policy, ctx: ReviewContext) -> Optional[Decision]:
+def _decision(policy: Policy, ctx: Union[ReviewContext, FirstVisitReviewContext], hook: str = 'follow_up_review') -> Optional[Decision]:
     """
-    What a `follow_up_review` policy decides when asked alone. Errors count as abstaining, since the stack run reports them.
+    What a review policy decides when asked alone. Errors count as abstaining, since the stack run reports them.
 
     Args:
-        policy (Policy): The `follow_up_review` policy.
-        ctx (ReviewContext): The context, with every metric the stack computed.
+        policy (Policy): The review policy.
+        ctx (Union[ReviewContext, FirstVisitReviewContext]): The context, with every metric the stack computed.
+        hook (str, optional): The review hook. Defaults to 'follow_up_review'.
 
     Returns:
         Optional[Decision]: Its decision, or None if it abstains (or fails).
     """
     try:
-        decision = policy.follow_up_review(ctx.for_policy(policy))
+        decision = getattr(policy, hook)(ctx.for_policy(policy))
     except Exception:
         return None
     return decision if isinstance(decision, Decision) else None
@@ -309,23 +311,28 @@ def _decision(policy: Policy, ctx: ReviewContext) -> Optional[Decision]:
 
 def _check_prompts(stack: PolicyStack, negotiated: dict, report: Report) -> None:
     """
-    Check the negotiation prompts the policies use: those of the `negotiate` decisions in the smoke test, and the prompt
-    files named by parameters (so a policy that negotiated on no sample is checked too).
+    Check the negotiation prompts the policies use against what the simulator of their visit type fills: those of the
+    `negotiate` decisions in the smoke test, and the prompt files named by parameters (so a policy that negotiated on
+    no sample is checked too; one of a `first_visit_review` policy as a first-visit prompt).
 
     Args:
         stack (PolicyStack): The policies.
-        negotiated (dict): ``{prompt path: record keys of the decisions using it}`` from the smoke test.
+        negotiated (dict): ``{(prompt path, visit type): record keys of the decisions using it}`` from the smoke test.
         report (Report): Report the findings are added to.
     """
-    metric_ids = {m.id for m in stack.metrics}
-    prompts = {os.path.abspath(path): (set(keys), True) for path, keys in negotiated.items()}
-    for policy in stack.describe():
-        for param, file in (policy.get('files') or {}).items():
-            path = os.path.abspath(file['path'])
-            if 'prompt' in param.lower() and path not in prompts:
-                prompts[path] = (set(), False)
-    for path, (keys, strict) in prompts.items():
-        for level, code, message in check_negotiation_prompt(path, metric_ids | keys, strict=strict):
+    prompts = {(os.path.abspath(path), vt): (set(keys), True) for (path, vt), keys in negotiated.items()}
+    for policy, described in zip(stack.policies, stack.describe()):
+        visit_types = ['first_visit'] if policy.implements('first_visit_review') else []
+        if policy.implements('follow_up_review') or not visit_types:
+            visit_types.append('follow_up_visit')
+        for param, file in (described.get('files') or {}).items():
+            for vt in visit_types:
+                key = (os.path.abspath(file['path']), vt)
+                if 'prompt' in param.lower() and key not in prompts:
+                    prompts[key] = (set(), False)
+    for (path, vt), (keys, strict) in prompts.items():
+        metric_ids = {m.id for m in stack.metrics_of(vt)}
+        for level, code, message in check_negotiation_prompt(path, metric_ids | keys, strict=strict, visit_type=vt):
             (report.error if level == 'error' else report.warning)(code, message, path)
 
 
@@ -365,7 +372,8 @@ def _report_review_conflicts(ids: list, would: Counter, decided: Counter, both: 
 
 
 
-def _smoke(stack: PolicyStack, report: Report, review_ctxs: list, restrict_ctxs: list, records: list) -> None:
+def _smoke(stack: PolicyStack, report: Report, review_ctxs: list, restrict_ctxs: list, records: list,
+           first_visit_ctxs: list = (), first_visit_records: list = ()) -> None:
     """
     Run the stack's hooks on the sample contexts (twice, to catch non-determinism) and report exceptions, invalid
     outputs, conflicts between policies and policies that never act; the outcomes go to ``report.info['smoke']``.
@@ -373,14 +381,17 @@ def _smoke(stack: PolicyStack, report: Report, review_ctxs: list, restrict_ctxs:
     Args:
         stack (PolicyStack): The policies.
         report (Report): Report the findings are added to.
-        review_ctxs (list): Review sample contexts.
+        review_ctxs (list): Follow-up review sample contexts.
         restrict_ctxs (list): Restrict sample contexts.
-        records (list): Agent-data patient records; each context is run with patients covering the values of the
-                        patient fields the policies read (see `_with_patient_variants`).
+        records (list): Agent-data follow-up patient records; each follow-up context is run with patients covering the
+                        values of the patient fields the policies read (see `_with_patient_variants`).
+        first_visit_ctxs (list, optional): First-visit review sample contexts. Defaults to ().
+        first_visit_records (list, optional): Agent-data first-visit patient records, for the first-visit contexts'
+                                              patient variants. Defaults to ().
     """
-    fields = stack.required_patient_fields
-    review_ctxs, restrict_ctxs = (_with_patient_variants(review_ctxs, records, fields),
-                                  _with_patient_variants(restrict_ctxs, records, fields))
+    review_ctxs, restrict_ctxs = (_with_patient_variants(review_ctxs, records, stack.patient_fields('follow_up_visit')),
+                                  _with_patient_variants(restrict_ctxs, records, stack.patient_fields('follow_up_visit')))
+    first_visit_ctxs = _with_patient_variants(first_visit_ctxs, first_visit_records, stack.patient_fields('first_visit'))
     files = _source_files(stack)
     problems = {}   # (level, code, message, where) -> sample labels
 
@@ -437,59 +448,84 @@ def _smoke(stack: PolicyStack, report: Report, review_ctxs: list, restrict_ctxs:
                            f"({shared_pairs[(a, b)]} pairs). Blocks are combined, so both apply; check that neither was "
                            f"meant to allow what the other blocks.")
 
-    if stack.follow_up_reviewers or stack.metrics:
-        outcomes, values = Counter(), {m.id: [] for m in stack.metrics}
+    negotiated = {}   # (prompt path, visit type) -> record keys of the decisions negotiating with it
+
+    def review(visit_type: str, hook: str, ctxs: list, compute: Callable, decide: Callable, keys: tuple, label_prefix: str) -> None:
+        """
+        Smoke-test one review hook and the user metrics of its visit type on that hook's samples.
+
+        Args:
+            visit_type (str): The visit type.
+            hook (str): Its review hook.
+            ctxs (list): ``(context, tag)`` samples.
+            compute (Callable): The stack's user-metric computation for the hook.
+            decide (Callable): The stack's review for the hook.
+            keys (tuple): ``(outcomes key, metric values key)`` in ``report.info['smoke']``.
+            label_prefix (str): Sample label prefix.
+        """
+        reviewers, metrics = stack._by_hook[hook], stack.metrics_of(visit_type)
+        if not (reviewers or metrics) or not ctxs:
+            return
+        outcomes, values = Counter(), {m.id: [] for m in metrics}
         would, decided, both = Counter(), Counter(), Counter()   # per policy / per (higher, lower) pair
-        negotiated = {}   # prompt path -> record keys of the decisions negotiating with it
         read = {p.id: [r[len(POLICY_REQUIRES_METRIC_PREFIX):] for r in p.requires if r.startswith(POLICY_REQUIRES_METRIC_PREFIX)]
-                for p in stack.follow_up_reviewers}
+                for p in reviewers}
         seen = {m: [] for ids in read.values() for m in ids}     # values of the metrics the policies read
-        for i, (ctx, tag) in enumerate(review_ctxs):
-            label = f"review sample {i}" + (f" ({tag})" if tag else '')
-            ok, custom = run(lambda: stack.compute_metrics(ctx), label)
+        errors_before = sum(level == 'error' for level, *_ in problems)
+        for i, (ctx, tag) in enumerate(ctxs):
+            label = f"{label_prefix} {i}" + (f" ({tag})" if tag else '')
+            ok, custom = run(lambda: compute(ctx), label)
             if not ok:
                 continue
             for key, value in custom.items():
                 values[key].append(value)
             full = replace(ctx, metrics={**ctx.metrics.to_dict(), **custom}) if custom else ctx
-            ok, first = run(lambda: stack.follow_up_review(full), label)
+            ok, first = run(lambda: decide(full), label)
             if not ok:
                 continue
-            ok, second = run(lambda: stack.follow_up_review(full), label)
+            ok, second = run(lambda: decide(full), label)
             if ok and first != second:
-                note('warning', 'nondeterministic', "`follow_up_review` returned different decisions for the same input; hooks must "
-                                                    "be pure functions of `ctx` (no randomness, no state).", label)
+                note('warning', 'nondeterministic', f"`{hook}` returned different decisions for the same input; hooks "
+                                                    f"must be pure functions of `ctx` (no randomness, no state).", label)
             outcomes[f"{first.decided_by}: {first.action}" if first.decided_by else 'keep (every policy abstained)'] += 1
             decided[first.decided_by] += 1
             current = full.metrics.to_dict()
             for m in seen:
                 seen[m].append(current.get(m))
-            alone = {p.id: _decision(p, full) for p in stack.follow_up_reviewers}   # what each would decide if asked alone
+            alone = {p.id: _decision(p, full, hook) for p in reviewers}   # what each would decide if asked alone
             for d in alone.values():
                 if d is not None and d.action == 'negotiate' and d.prompt_path:
-                    negotiated.setdefault(d.prompt_path, set()).update(d.record)
+                    negotiated.setdefault((d.prompt_path, visit_type), set()).update(d.record)
             wants = [pid for pid, d in alone.items() if d is not None]
             would.update(wants)
             both.update((a, b) for x, a in enumerate(wants) for b in wants[x + 1:])
-        smoke['review'] = {'samples': len(review_ctxs), 'outcomes': dict(outcomes)}
+        outcome_key, values_key = keys
+        smoke[outcome_key] = {'samples': len(ctxs), 'outcomes': dict(outcomes)}
+        failed = sum(level == 'error' for level, *_ in problems) > errors_before   # a failing hook says nothing about its conditions
         if values:
-            smoke['metric_values'] = {key: summarize_values(v) for key, v in values.items()}
-            if not any(level == 'error' for level, *_ in problems):
-                for key, summary in smoke['metric_values'].items():
+            smoke[values_key] = {key: summarize_values(v) for key, v in values.items()}
+            if not failed:
+                for key, summary in smoke[values_key].items():
                     if summary['samples'] > 1 and summary['distinct'] == 1:
                         report.warning('constant_metric',
                                        f"Metric `{key}` has the same value ({values[key][0]!r}) on all {summary['samples']} "
                                        f"samples, so it cannot tell patients apart. Check what it reads and how it "
                                        f"computes the value.")
-        if len(stack.follow_up_reviewers) > 1:
-            smoke['review']['would_decide_alone'] = {p.id: would[p.id] for p in stack.follow_up_reviewers}
-            _report_review_conflicts([p.id for p in stack.follow_up_reviewers], would, decided, both, len(review_ctxs), report)
-        if not any(level == 'error' for level, *_ in problems):     # a failing hook says nothing about its conditions
-            for p in stack.follow_up_reviewers:
+        if len(reviewers) > 1:
+            smoke[outcome_key]['would_decide_alone'] = {p.id: would[p.id] for p in reviewers}
+            _report_review_conflicts([p.id for p in reviewers], would, decided, both, len(ctxs), report)
+        if not failed:
+            for p in reviewers:
                 if not would[p.id]:
                     ranges = {m: summarize_values(seen[m]) for m in read[p.id]}
-                    others = [o.id for o in stack.follow_up_reviewers if o.id != p.id]
-                    report.warning('never_active', _never_active_message(p.id, 'follow_up_review', len(review_ctxs), ranges, others))
+                    others = [o.id for o in reviewers if o.id != p.id]
+                    report.warning('never_active', _never_active_message(p.id, hook, len(ctxs), ranges, others))
+
+    review('follow_up_visit', 'follow_up_review', review_ctxs, stack.compute_metrics, stack.follow_up_review,
+           ('review', 'metric_values'), 'review sample')
+    review('first_visit', 'first_visit_review', first_visit_ctxs, stack.compute_first_visit_metrics,
+           stack.first_visit_review, ('first_visit_review', 'first_visit_metric_values'), 'first-visit sample')
+    if stack.follow_up_reviewers or stack.first_visit_reviewers:
         _check_prompts(stack, negotiated, report)
 
     for (level, code, message, where), samples in problems.items():
@@ -550,21 +586,64 @@ def _sample_booking(ctx: ReviewContext, custom: dict, decision: Decision, outcom
 
 
 
-def _sample_run(stack: PolicyStack, review_ctxs: list, restrict_ctxs: list, records: list, time: dict,
-                capacity: dict) -> RunData:
+def _sample_first_visit_booking(ctx: FirstVisitReviewContext, custom: dict, decision: Decision, outcome: str) -> dict:
     """
-    A synthetic finished run for smoke-testing evaluations: one booking per review sample, booked as the stack decides
-    (`keep` books the preferred schedule, `auto` the hospital one, `negotiate` alternates an accepted and a kept
-    negotiation), with the restrictions the `follow_up_restrict` policies place on its tests. Samples whose hooks fail are left
-    out (the hook smoke test reports them).
+    A first-visit booking as the simulator records it, for a sample context decided by the stack.
+
+    Args:
+        ctx (FirstVisitReviewContext): The sample.
+        custom (dict): The first-visit user metric values.
+        decision (Decision): The stack's decision.
+        outcome (str): The negotiation outcome (``'auto'`` / ``'accepted'`` book the earliest appointment).
+
+    Returns:
+        dict: The booking.
+    """
+    patient = ctx.patient.to_dict()
+    schedules = thaw(ctx.schedules)
+    moved = outcome in ('auto', 'accepted') and not ctx.metrics.to_dict().get('same_slot')
+    booked = schedules['hospital'] if outcome in ('auto', 'accepted') else schedules['preferred']
+    department = patient.get('department')
+    metrics = {**ctx.metrics.to_dict(), '_P': schedules['preferred'], '_T': schedules['hospital'], **custom,
+               **decision.record, 'negotiation_action': decision.action, 'do_negotiate': decision.do_negotiate,
+               'decided_by': decision.decided_by, 'negotiation_outcome': outcome,
+               'negotiation_rounds': 1 if outcome in ('accepted', 'kept') else 0}
+    return {
+        'visit_type': 'first_visit',
+        'patient': patient.get('patient'),
+        'attending_physician': booked['doctor'],
+        'department': department[0] if isinstance(department, list) and department else department,
+        'date': booked['date'],
+        'schedule': [booked['start'], booked['end']],
+        'preference': 'asap' if moved else ctx.preference,
+        'preferred_doctor': patient.get('attending_physician') if ctx.preference == 'doctor' else "Doesn't matter",
+        'valid_from': patient.get('valid_from') if ctx.preference == 'date' else None,
+        'test': None,
+        'negotiation_metrics': metrics,
+        'status': 'scheduled',
+    }
+
+
+
+def _sample_run(stack: PolicyStack, review_ctxs: list, restrict_ctxs: list, records: list, time: dict,
+                capacity: dict, first_visit_ctxs: list = (), first_visit_records: list = ()) -> RunData:
+    """
+    A synthetic finished run for smoke-testing evaluations: one follow-up booking per review sample, booked as the
+    stack decides (`keep` books the preferred schedule, `auto` the hospital one, `negotiate` alternates an accepted
+    and a kept negotiation), with the restrictions the `follow_up_restrict` policies place on its tests; and one
+    first-visit booking per first-visit sample, booked the same way. Samples whose hooks fail are left out (the hook
+    smoke test reports them).
 
     Args:
         stack (PolicyStack): The policies, metrics and evaluations.
         review_ctxs (list): Review sample contexts.
         restrict_ctxs (list): Restrict sample contexts (cycled over the bookings).
-        records (list): Agent-data patient records (`RunData.patients`).
+        records (list): Agent-data follow-up patient records (`RunData.patients`).
         time (dict): The operating window (``start_hour``, ``end_hour``, ``time_unit``).
         capacity (dict): The test capacity (`RunData.capacity`).
+        first_visit_ctxs (list, optional): First-visit review sample contexts. Defaults to ().
+        first_visit_records (list, optional): Agent-data first-visit patient records (`RunData.first_visit_patients`).
+                                              Defaults to ().
 
     Returns:
         RunData: The run.
@@ -591,10 +670,33 @@ def _sample_run(stack: PolicyStack, review_ctxs: list, restrict_ctxs: list, reco
             restrictions = {pid: sorted([c, d] for c, d in pairs if c in codes) for pid, pairs in blocked.items()}
         booking = _sample_booking(ctx, custom, decision, outcome, restrictions, bool(stack.follow_up_restrictors), time)
         run_records.append({'gt': ctx.patient.to_dict(), 'pred': booking, 'status': True, 'status_code': 'pass'})
-    metadata = {**time, 'policies': stack.describe(), 'metrics': stack.describe_metrics(),
+
+    first_visit_records_out, negotiations = [], 0
+    for ctx in first_visit_ctxs:
+        try:
+            custom = stack.compute_first_visit_metrics(ctx)
+            decision = stack.first_visit_review(replace(ctx, metrics={**ctx.metrics.to_dict(), **custom}) if custom else ctx)
+        except Exception:
+            continue
+        if decision.action == 'negotiate':
+            outcome = 'accepted' if negotiations % 2 == 0 else 'kept'
+            negotiations += 1
+        else:
+            outcome = 'auto' if decision.action == 'auto' else 'none'
+        booking = _sample_first_visit_booking(ctx, custom, decision, outcome)
+        first_visit_records_out.append({'gt': ctx.patient.to_dict(), 'pred': booking, 'status': True, 'status_code': 'pass'})
+
+    described, metrics = stack.describe(), stack.describe_metrics()
+    of_visit = lambda visit_type: [p for p in described if set(p['hooks']) & set(POLICY_VISIT_HOOKS[visit_type])]
+    metadata = {**time, 'policies': of_visit('follow_up_visit'),
+                'metrics': [m for m in metrics if m['visit_type'] == 'follow_up_visit'],
+                'first_visit_policies': of_visit('first_visit'),
+                'first_visit_metrics': [m for m in metrics if m['visit_type'] == 'first_visit'],
                 'evaluations': stack.describe_evaluations()}
     return RunData(path='<smoke-test run>', result_file='<smoke-test run>', metadata=metadata, records=run_records,
-                   patients={r.get('patient'): r for r in records}, capacity=capacity)
+                   patients={r.get('patient'): r for r in records}, capacity=capacity,
+                   first_visit_records=first_visit_records_out,
+                   first_visit_patients={r.get('patient'): r for r in first_visit_records})
 
 
 
@@ -611,15 +713,20 @@ def _baseline_run(run: RunData, stack: PolicyStack) -> RunData:
         RunData: The run.
     """
     own = {m.id for m in stack.metrics}
-    records = []
-    for r in run.records:
+
+    def without_policies(r: dict, **extra) -> dict:
         metrics = r['pred']['negotiation_metrics']
         kept = {k: v for k, v in metrics.items() if k in POLICY_RESERVED_RECORD_KEYS and k not in own}
-        kept.update({'ti': None, 'negotiation_action': 'keep', 'do_negotiate': False, 'decided_by': None,
-                     'negotiation_outcome': 'none', 'negotiation_rounds': 0})
-        records.append({**r, 'pred': {**r['pred'], 'negotiation_metrics': kept, 'restrictions': {}, 'capacity_protection': None}})
-    metadata = {**run.metadata, 'policies': [], 'metrics': [], 'evaluations': []}
-    return replace(run, records=records, metadata=metadata)
+        kept.update({'negotiation_action': 'keep', 'do_negotiate': False, 'decided_by': None,
+                     'negotiation_outcome': 'none', 'negotiation_rounds': 0, **extra})
+        return {**r, 'pred': {**r['pred'], 'negotiation_metrics': kept}}
+
+    records = [without_policies(r, ti=None) for r in run.records]
+    records = [{**r, 'pred': {**r['pred'], 'restrictions': {}, 'capacity_protection': None}} for r in records]
+    first_visit = [without_policies(r) for r in run.first_visit_records]
+    metadata = {**run.metadata, 'policies': [], 'metrics': [], 'first_visit_policies': [], 'first_visit_metrics': [],
+                'evaluations': []}
+    return replace(run, records=records, first_visit_records=first_visit, metadata=metadata)
 
 
 
@@ -662,18 +769,21 @@ def _smoke_evaluations(stack: PolicyStack, report: Report, run: RunData) -> None
     """
     files = _source_files(stack)
     smoke = report.info.setdefault('smoke', {})
-    decided = Counter(f"{b['negotiation_metrics']['decided_by'] or 'nobody'}: {b['negotiation_metrics']['negotiation_outcome']}"
-                      for b in run.bookings)
-    out = {'run': {'bookings': len(run.bookings), 'patients': len(run.patients), 'outcomes': dict(decided),
-                   'note': "A synthetic run: one booking per review sample, booked as the policies decide (a negotiation "
-                           "alternates accepted and kept), all successful."},
+    decided = lambda bookings: dict(Counter(f"{b['negotiation_metrics']['decided_by'] or 'nobody'}: "
+                                            f"{b['negotiation_metrics']['negotiation_outcome']}" for b in bookings))
+    out = {'run': {'bookings': len(run.bookings), 'patients': len(run.patients), 'outcomes': decided(run.bookings),
+                   'first_visit_bookings': len(run.first_visit_bookings),
+                   'first_visit_patients': len(run.first_visit_patients),
+                   'first_visit_outcomes': decided(run.first_visit_bookings),
+                   'note': "A synthetic run: one booking per review sample (follow-up and first-visit), booked as the "
+                           "policies decide (a negotiation alternates accepted and kept), all successful."},
            'results': {}}
     smoke['evaluations'] = out
-    if not run.bookings:
+    if not run.bookings and not run.first_visit_bookings:
         report.warning('smoke_skipped', "No sample booking could be made (the hooks failed on every sample), so the "
                                         "evaluations were not run; fix the hook errors first.")
         return
-    empty = replace(run, records=[])
+    empty = replace(run, records=[], first_visit_records=[])
     baseline = _baseline_run(run, stack)
     for evaluation in stack.evaluations:
         try:
@@ -753,47 +863,11 @@ def _operating_window(agent_data_path: str) -> dict:
 
 
 
-def _warn_first_visit_untested(stack: PolicyStack, report: Report) -> None:
-    for p in stack.first_visit_reviewers:
-        report.warning('first_visit_untested', f"`{p.id}`.first_visit_review is not smoke-tested (the samples are follow-up "
-                                               f"ones): it was checked for its definition only, so run a test simulation "
-                                               f"of first visits before relying on it.")
-
-
-
-def _check_first_visit_data(stack: PolicyStack, report: Report, agent_data_path: str) -> None:
-    """
-    Check the first-visit patient fields the policies require against the agent data. First-visit hooks have no
-    smoke-test samples, so they (and any evaluations of the configs) are checked for their definition only.
-
-    Args:
-        stack (PolicyStack): The first-visit policies.
-        report (Report): Report the findings are added to.
-        agent_data_path (str): An agent data JSON file or directory.
-    """
-    try:
-        records = load_patient_records(agent_data_path, 'first_visit')
-    except Exception as e:
-        report.error('agent_data_unreadable', f"Could not read agent data {agent_data_path}: {type(e).__name__}: {e}")
-        return
-    if not records:
-        report.error('no_first_visit_patients', f"{agent_data_path} has no first-visit patients to check the policies against.")
-        return
-    report.info['agent_data_patients'] = len(records)
-    if not _check_patient_fields(stack, report, records, agent_data_path, 'first_visit'):
-        return
-    _warn_first_visit_untested(stack, report)
-    if stack.evaluations:
-        report.warning('evaluations_untested', f"Evaluations {[e.id for e in stack.evaluations]} are not smoke-tested in a "
-                                               f"first-visit list (their sample run is built from follow-up samples); list "
-                                               f"them in a follow-up config to test them.")
-
-
-
 def _smoke_with_data(stack: PolicyStack, report: Report, agent_data_path: str, sample_dir: Optional[str] = None) -> None:
     """
     Check the required patient fields against the agent data, build (or reuse) the smoke-test samples from it, and run
-    the smoke test.
+    the smoke test: on the follow-up samples for the follow-up hooks and metrics, on the first-visit samples for the
+    first-visit ones, and on a synthetic run of both for the evaluations.
 
     Args:
         stack (PolicyStack): The policies.
@@ -802,31 +876,52 @@ def _smoke_with_data(stack: PolicyStack, report: Report, agent_data_path: str, s
         sample_dir (Optional[str], optional): Directory caching the samples built from the data (see `sample_contexts`).
                                               Defaults to None.
     """
+    follow_up = bool(stack.follow_up_reviewers or stack.follow_up_restrictors or stack.follow_up_metrics)
+    first_visit = bool(stack.first_visit_reviewers or stack.first_visit_metrics)
     try:
         records = load_patient_records(agent_data_path)
+        first_visit_records = load_patient_records(agent_data_path, 'first_visit')
     except Exception as e:
         report.error('agent_data_unreadable', f"Could not read agent data {agent_data_path}: {type(e).__name__}: {e}")
         return
-    if not records:
-        report.error('no_followup_patients', f"{agent_data_path} has no follow-up patients to test the policies on.")
+    if follow_up and not records:
+        report.error('no_followup_patients', f"{agent_data_path} has no follow-up patients to test the follow-up policies on.")
+        return
+    if first_visit and not first_visit_records:
+        report.error('no_first_visit_patients', f"{agent_data_path} has no first-visit patients to test the first-visit "
+                                                f"policies on.")
+        return
+    if not records and not first_visit_records:
+        report.error('no_patients', f"{agent_data_path} has no patients to test the evaluations on.")
         return
     report.info['agent_data_patients'] = len(records)
-    if not _check_patient_fields(stack, report, records, agent_data_path):
+    report.info['first_visit_patients'] = len(first_visit_records)
+    if follow_up and not _check_patient_fields(stack, report, records, agent_data_path):
+        return
+    if first_visit and not _check_patient_fields(stack, report, first_visit_records, agent_data_path, 'first_visit'):
         return
 
+    review_ctxs, restrict_ctxs, first_visit_ctxs = [], [], []
     try:
-        review_ctxs, restrict_ctxs = sample_contexts(agent_data_path, sample_dir)
+        if records and (follow_up or stack.evaluations):
+            review_ctxs, restrict_ctxs = sample_contexts(agent_data_path, sample_dir)
+        if first_visit_records and (first_visit or stack.evaluations):
+            first_visit_ctxs = first_visit_sample_contexts(agent_data_path, sample_dir)
     except Exception as e:
         report.error('samples_failed', f"Could not build smoke-test samples from {agent_data_path}: {type(e).__name__}: {e}")
         return
     report.info['samples'] = {'review': len(review_ctxs), 'restrict': len(restrict_ctxs),
-                              'digest': agent_data_digest(agent_data_path)[:12]}
-    _smoke(stack, report, review_ctxs, restrict_ctxs, records)
-    _warn_first_visit_untested(stack, report)
+                              'first_visit_review': len(first_visit_ctxs), 'digest': agent_data_digest(agent_data_path)[:12]}
+    if first_visit and not first_visit_ctxs:
+        report.warning('first_visit_untested', f"No first-visit patient in {agent_data_path} asks for a doctor or a date "
+                                               f"that can be booked at the start, so the first-visit hooks and metrics "
+                                               f"were checked for their definition only; run a test simulation of first "
+                                               f"visits before relying on them.")
+    _smoke(stack, report, review_ctxs, restrict_ctxs, records, first_visit_ctxs, first_visit_records)
     if stack.evaluations:
         window = _operating_window(agent_data_path)
-        capacity = capacity_table(_first_hospital(agent_data_path), window['start_hour'], window['end_hour'])
-        run = _sample_run(stack, review_ctxs, restrict_ctxs, records, window, capacity)
+        capacity = capacity_table(_first_hospital(agent_data_path), window['start_hour'], window['end_hour']) if records else {}
+        run = _sample_run(stack, review_ctxs, restrict_ctxs, records, window, capacity, first_visit_ctxs, first_visit_records)
         _smoke_evaluations(stack, report, run)
 
 
@@ -932,9 +1027,8 @@ def validate_config(paths: Union[str, os.PathLike, list],
                                fields).
         sample_dir (Optional[str], optional): Directory caching the samples (see `sample_contexts`). Defaults to None.
         visit_type (Optional[str], optional): The scheduling task the configs are listed for (``'first_visit'`` or
-            ``'follow_up_visit'``), loaded as that task's list (`load_policy_config`). A first-visit list is checked
-            against the first-visit patients and not smoke-tested (there are no first-visit samples). None loads the
-            configs as they are. Defaults to None.
+            ``'follow_up_visit'``), loaded as that task's list (`load_policy_config`). None loads the configs as they
+            are. Defaults to None.
 
     Returns:
         Report: The findings; ``info`` holds the loaded policies, metrics and evaluations and the smoke-test outcomes
@@ -973,8 +1067,5 @@ def validate_config(paths: Union[str, os.PathLike, list],
         tree = _parse(path, report)
         if tree is not None:
             _static_checks(tree, path, report)
-    if visit_type == 'first_visit':
-        _check_first_visit_data(stack, report, agent_data_path)
-    else:
-        _smoke_with_data(stack, report, agent_data_path, sample_dir)
+    _smoke_with_data(stack, report, agent_data_path, sample_dir)
     return report
