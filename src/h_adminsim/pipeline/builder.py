@@ -1,11 +1,10 @@
 import os
+from sconf import Config
 from typing import Optional
 
-from sconf import Config
-
-from h_adminsim.agent.supervisor import SupervisorAgent
 from h_adminsim.pipeline.h_mas import HospitalMAS
 from h_adminsim.pipeline.simulation import Simulator
+from h_adminsim.agent.supervisor import SupervisorAgent
 from h_adminsim.policy.builder import load_policy_config, pin_policy_config, task_policy_configs
 from h_adminsim.task.opfu_task import OutpatientFollowUpScheduling
 from h_adminsim.task.opfv_task import OutpatientFirstIntake, OutpatientFirstScheduling
@@ -28,6 +27,7 @@ def _uses_vllm(model: str) -> bool:
     return not any(m in model.lower() for m in ['gpt', 'gemini'])
 
 
+
 def prepare_run(config: Config, task_types: list[str], output_dir: str) -> None:
     """
     Prepare a run's output folder: check each scheduling task's policies against the agent data, copy them into the
@@ -48,21 +48,56 @@ def prepare_run(config: Config, task_types: list[str], output_dir: str) -> None:
     yaml_save(os.path.join(output_dir, 'args.yaml'), config)
 
 
-def build_simulator(config: Config, task_types: list[str], max_patients: Optional[int] = None) -> Simulator:
+
+def build_simulator(config: Config,
+                    task_types: list[str],
+                    max_patients: Optional[int] = None,
+                    num_staff: int = 1) -> Simulator:
     """
-    The simulator of a simulation config: the staff multi-agent system and the requested tasks.
+    The simulator of a simulation config: the requested tasks of each staff, with their own multi-agent system, and
+    the scheduling policies they share.
 
     Args:
         config (Config): Simulation config (as ``config/agent_simulate.yaml``).
         task_types (list[str]): Task types to run: ``first_visit_intake``, ``first_visit_scheduling`` and/or
                                 ``follow_up_visit_scheduling``.
         max_patients (Optional[int], optional): Patients simulated per hospital (see `Simulator`). Defaults to None.
+        num_staff (int, optional): Staff simulating a hospital's patients at once (see `Simulator`). Defaults to 1.
 
     Returns:
         Simulator: The simulator; run it on ``config.agent_test_data``.
     """
-    task = dict()
     policy_configs = task_policy_configs(config.schedule_task)
+    policies = {visit_type: load_policy_config(policy_configs[visit_type], visit_type)
+                for visit_type, task_name in (('first_visit', 'first_visit_scheduling'), ('follow_up_visit', 'follow_up_visit_scheduling'))
+                if task_name in task_types}
+
+    return Simulator(
+        task=lambda: _build_tasks(config, task_types, policies),
+        simulation_start_day_before=config.booking_days_before_simulation,
+        fhir_integration=config.integration_with_fhir,
+        fhir_url=config.fhir_url,
+        fhir_max_connection_retries=config.fhir_max_connection_retries,
+        random_seed=config.seed,
+        max_patients=max_patients,
+        num_staff=num_staff,
+    )
+
+
+
+def _build_tasks(config: Config, task_types: list[str], policies: dict) -> dict:
+    """
+    One staff's tasks: the requested tasks around a new staff multi-agent system.
+
+    Args:
+        config (Config): Simulation config (as ``config/agent_simulate.yaml``).
+        task_types (list[str]): Task types to run.
+        policies (dict): ``{visit type: PolicyStack}`` of the scheduling tasks to run.
+
+    Returns:
+        dict: ``{task name: task}``.
+    """
+    task = dict()
     mas_structure = init_mas_system(
         orchestrator_model=config.task_model,
         orchestrator_vllm_endpoint=config.vllm_url,
@@ -105,7 +140,7 @@ def build_simulator(config: Config, task_types: list[str], max_patients: Optiona
             fhir_integration=config.integration_with_fhir,
             scheduling_strategy=config.schedule_task.scheduling_strategy,
             patient_vllm_endpoint=patient_vllm_endpoint,
-            policy_config=policy_configs['first_visit'],
+            policies=policies['first_visit'],
         )
         task[_task.name] = _task
     if 'follow_up_visit_scheduling' in task_types:
@@ -120,16 +155,8 @@ def build_simulator(config: Config, task_types: list[str], max_patients: Optiona
             fhir_integration=config.integration_with_fhir,
             scheduling_strategy=config.schedule_task.scheduling_strategy,
             patient_vllm_endpoint=patient_vllm_endpoint,
-            policy_config=policy_configs['follow_up_visit'],
+            policies=policies['follow_up_visit'],
         )
         task[_task.name] = _task
 
-    return Simulator(
-        task=task,
-        simulation_start_day_before=config.booking_days_before_simulation,
-        fhir_integration=config.integration_with_fhir,
-        fhir_url=config.fhir_url,
-        fhir_max_connection_retries=config.fhir_max_connection_retries,
-        random_seed=config.seed,
-        max_patients=max_patients,
-    )
+    return task

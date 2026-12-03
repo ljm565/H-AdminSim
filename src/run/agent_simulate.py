@@ -70,7 +70,12 @@ def simulate(config: Config, args: Namespace, single_file: Optional[str] = None)
         init_worker_logging(args.logging_dir, config.task_model.replace('/', '_'))
 
     # Build the tasks and run
-    simulator = build_simulator(config, args.type, max_patients=args.max_patients)
+    simulator = build_simulator(
+        config, 
+        args.type, 
+        max_patients=args.max_patients, 
+        num_staff=args.num_staff
+    )
     simulator.run(
         simulation_data_path=config.agent_test_data if single_file is None else single_file,
         output_dir=args.output_dir,
@@ -110,6 +115,7 @@ def main(args: Namespace) -> None:
         if args.logging_dir is None:
             args.logging_dir = os.path.join(args.output_dir, 'logs')
             os.makedirs(args.logging_dir, exist_ok=True)
+        
         with ProcessPoolExecutor(max_workers=num_workers) as ex:
             futures = {ex.submit(simulate, config, args, path): path for path in simulation_data_files}
             for fut in as_completed(futures):
@@ -136,6 +142,7 @@ if __name__ == '__main__':
     parser.add_argument('--num_workers', type=int, required=False, default=1, help='Whether execute the code with multi-processing or not')
     parser.add_argument('--logging_dir', type=str, required=False, default=None, help='Directory for log files (used only in multiprocessing mode)')
     parser.add_argument('--max_patients', type=int, required=False, default=None, help='Patients simulated per hospital (drawn after the seeded shuffle); default: all')
+    parser.add_argument('--num_staff', type=int, required=False, default=1, help='Staff simulating one hospital\'s patients at once, each with their own agents (bookings hold the doctors and devices they may book); default: 1, one patient after another')
     args = parser.parse_args()
 
     main(args)

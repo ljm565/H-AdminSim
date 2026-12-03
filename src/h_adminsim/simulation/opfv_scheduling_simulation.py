@@ -451,76 +451,81 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
         # Snapshot the list: a successful reschedule pops the entry from `waiting_list` mid-iteration
         for turn, (idx, original) in enumerate(list(self.environment.waiting_list)):
             if original['status'] == SCHEDULE_STATUS['scheduled'] and original.get('visit_type') == 'first_visit':
-                # A tool-calling / reasoning-fallback failure only means this waiting entry could not be
-                # improved this round; it stays on the waiting list and must not end the whole simulation.
-                try:
-                    new_schedule = self._get_rescheduled_result(
-                        known_condition=original,
-                        doctor_information=doctor_information,
-                        **kwargs
-                    )
-                except Exception as e:
-                    log(f'Automatic waiting list update failed to produce a schedule: {e}', level='warning')
-                    result_dict = {
-                        'gt': ['automatic rescheduling'],
-                        'pred': [None],
-                        'status': [False],
-                        'status_code': [STATUS_CODES['reschedule']['schedule'].format(status_code=STATUS_CODES['format'])],
-                        'dialog': ['automatic waiting list update from the system']
-                    }
-                    yield {'doctor_information': doctor_information, 'result_dict': result_dict, 'original': original}
-                    continue
+                # Concurrent staff: an entry whose patient or doctors another call holds waits for a later update
+                with self.environment.engage(original['patient'], self.environment.booking_resources(original), blocking=False) as held:
+                    if not held or original['status'] != SCHEDULE_STATUS['scheduled']:
+                        continue
 
-                # Sanity check
-                ## No GT case
-                if self.sanity_checker is None:
-                    status, status_code = True, STATUS_CODES['correct']
-                else:
-                    status, status_code = self.sanity_checker.schedule_check(
-                        prediction=new_schedule,
-                        gt_patient_condition=original,
-                        doctor_information=doctor_information,
-                        environment=self.environment
-                    )
-                
-                if status:
+                    # A tool-calling / reasoning-fallback failure only means this waiting entry could not be
+                    # improved this round; it stays on the waiting list and must not end the whole simulation.
                     try:
-                        final_schedule = self._check_reschedule_validity(
-                            idx=idx,
-                            new_schedule=new_schedule,
-                            original_schedule=original,
+                        new_schedule = self._get_rescheduled_result(
+                            known_condition=original,
                             doctor_information=doctor_information,
+                            **kwargs
                         )
-                        if final_schedule is not None:
-                            result_dict = {
-                                'gt': ['automatic rescheduling'],
-                                'pred': [final_schedule],
-                                'status': [True],
-                                'status_code': [STATUS_CODES['correct']],
-                                'dialog': ['automatic waiting list update from the system']
-                            }
-                            yield {'doctor_information': doctor_information, 'result_dict': result_dict, 'original': original}
-
-                    except:
-                        log('No sanity checker is available; an error occurred while parsing the prediction. Returning a failure result.', level='warning')
+                    except Exception as e:
+                        log(f'Automatic waiting list update failed to produce a schedule: {e}', level='warning')
                         result_dict = {
                             'gt': ['automatic rescheduling'],
-                            'pred': [new_schedule],
+                            'pred': [None],
                             'status': [False],
                             'status_code': [STATUS_CODES['reschedule']['schedule'].format(status_code=STATUS_CODES['format'])],
                             'dialog': ['automatic waiting list update from the system']
                         }
                         yield {'doctor_information': doctor_information, 'result_dict': result_dict, 'original': original}
+                        continue
 
-                else:
-                    result_dict = {
-                        'gt': ['automatic rescheduling'],
-                        'pred': [new_schedule],
-                        'status': [status],
-                        'status_code': [STATUS_CODES['reschedule']['schedule'].format(status_code=status_code)],
-                        'dialog': ['automatic waiting list update from the system']
-                    }
-                    yield {'doctor_information': doctor_information, 'result_dict': result_dict, 'original': original}
+                    # Sanity check
+                    ## No GT case
+                    if self.sanity_checker is None:
+                        status, status_code = True, STATUS_CODES['correct']
+                    else:
+                        status, status_code = self.sanity_checker.schedule_check(
+                            prediction=new_schedule,
+                            gt_patient_condition=original,
+                            doctor_information=doctor_information,
+                            environment=self.environment
+                        )
+                
+                    if status:
+                        try:
+                            final_schedule = self._check_reschedule_validity(
+                                idx=idx,
+                                new_schedule=new_schedule,
+                                original_schedule=original,
+                                doctor_information=doctor_information,
+                            )
+                            if final_schedule is not None:
+                                result_dict = {
+                                    'gt': ['automatic rescheduling'],
+                                    'pred': [final_schedule],
+                                    'status': [True],
+                                    'status_code': [STATUS_CODES['correct']],
+                                    'dialog': ['automatic waiting list update from the system']
+                                }
+                                yield {'doctor_information': doctor_information, 'result_dict': result_dict, 'original': original}
+
+                        except:
+                            log('No sanity checker is available; an error occurred while parsing the prediction. Returning a failure result.', level='warning')
+                            result_dict = {
+                                'gt': ['automatic rescheduling'],
+                                'pred': [new_schedule],
+                                'status': [False],
+                                'status_code': [STATUS_CODES['reschedule']['schedule'].format(status_code=STATUS_CODES['format'])],
+                                'dialog': ['automatic waiting list update from the system']
+                            }
+                            yield {'doctor_information': doctor_information, 'result_dict': result_dict, 'original': original}
+
+                    else:
+                        result_dict = {
+                            'gt': ['automatic rescheduling'],
+                            'pred': [new_schedule],
+                            'status': [status],
+                            'status_code': [STATUS_CODES['reschedule']['schedule'].format(status_code=status_code)],
+                            'dialog': ['automatic waiting list update from the system']
+                        }
+                        yield {'doctor_information': doctor_information, 'result_dict': result_dict, 'original': original}
 
 
     def scheduling(self,

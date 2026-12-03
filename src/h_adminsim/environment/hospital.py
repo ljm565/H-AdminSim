@@ -1,10 +1,12 @@
 import time
 import random
+import threading
 from copy import deepcopy
 from datetime import timedelta
-from typing import Union, Optional
 from collections import defaultdict
+from contextlib import contextmanager
 from decimal import Decimal, getcontext
+from typing import Any, Iterable, Iterator, Union, Optional
 
 from h_adminsim.task.fhir_manager import FHIRManager
 from h_adminsim.registry.variables import SCHEDULE_STATUS, NOSHOW_REBOOK_STATUS
@@ -76,10 +78,21 @@ class HospitalEnvironment:
         self._PATIENT_NUM = len(agent_test_data.get('agent_data')) if agent_test_data.get('agent_data', None) != None else 100
         _country_code = agent_test_data.get('metadata').get('country_code', 'KR')
         self.booking_num = {k: 0 for k in agent_test_data.get('doctor')}
-        
+
+        # Concurrent staff (see `enable_concurrency`): resource locks, patients in a call, and each call's clock
+        self.concurrent = False
+        self.state_lock = threading.RLock()
+        self._local = threading.local()
+        self._claims = {}
+        self._department_doctors = defaultdict(list)
+        for name, info in agent_test_data.get('doctor').items():
+            self._department_doctors[info['department']].append(name)
+        self._test_devices = {test['code']: sorted(test.get('devices', {}))
+                              for tests in (agent_test_data.get('test') or {}).values() for test in tests}
+
         # Time setting
         self._utc_offset = get_utc_offset(_country_code)
-        self.current_time = get_iso_time(
+        self._current_time = get_iso_time(
             time_hour=random.uniform(max(0, self._START_HOUR - 6), max(0, self._START_HOUR - self._epsilon)),
             date=datetime_to_str(str_to_datetime(self._START_DATE) - timedelta(days=self._days_before), "%Y-%m-%d"),
             utc_offset=self._utc_offset
@@ -102,6 +115,258 @@ class HospitalEnvironment:
         self._fhir_device_cache = None
         self._fhir_schedule_cache = None
         self._fhir_slot_cache = None
+
+
+    @property
+    def current_time(self) -> str:
+        """
+        The hospital time; inside a concurrent call (see `call_scope`), the time that call works at.
+
+        Returns:
+            str: ISO time.
+        """
+        clock = getattr(self._local, 'clock', None)
+        return self._current_time if clock is None else clock
+
+
+    @current_time.setter
+    def current_time(self, value: str) -> None:
+        """
+        Set the hospital time.
+
+        Args:
+            value (str): ISO time.
+        """
+        self._current_time = value
+
+
+    def enable_concurrency(self) -> None:
+        """
+        Let several staff simulate patients of this hospital at once. A booking then holds the doctors and devices it
+        may book (`reserve`), an event leaves alone the patients another call is handling (`claim`), the status sweep
+        skips them, and each call works at its own time (`call_scope`). Without it, all of these are no-ops.
+        """
+        self.concurrent = True
+        self._resource_cond = threading.Condition(threading.Lock())
+        self._resource_owner = {}
+
+
+    def department_resources(self, department: str) -> list[tuple[str, str]]:
+        """
+        The resources a first-visit booking in a department may touch: every doctor of the department.
+
+        Args:
+            department (str): Department name.
+
+        Returns:
+            list[tuple[str, str]]: ``('doctor', name)`` keys.
+        """
+        return [('doctor', name) for name in self._department_doctors.get(department, [])]
+
+
+    def follow_up_resources(self, doctor: str, test_codes: Iterable[str]) -> list[tuple[str, str]]:
+        """
+        The resources a follow-up booking may touch: its attending doctor and every device of its tests.
+
+        Args:
+            doctor (str): Attending physician.
+            test_codes (Iterable[str]): Codes of the booking's tests.
+
+        Returns:
+            list[tuple[str, str]]: ``('doctor', name)`` and ``('device', name)`` keys.
+        """
+        return [('doctor', doctor)] + [('device', device) for code in test_codes for device in self._test_devices.get(code, [])]
+
+
+    def booking_resources(self, booking: dict) -> list[tuple[str, str]]:
+        """
+        The resources that changing an existing booking (cancelling or moving it) may touch.
+
+        Args:
+            booking (dict): A booking in `patient_schedules`.
+
+        Returns:
+            list[tuple[str, str]]: Resource keys (see `department_resources`, `follow_up_resources`).
+        """
+        if booking['visit_type'] == 'first_visit':
+            return self.department_resources(booking['department'])
+        return self.follow_up_resources(booking['attending_physician'], [t['code'] for t in booking.get('test') or []])
+
+
+    @contextmanager
+    def reserve(self, resources: Iterable[tuple[str, str]], blocking: bool = True) -> Iterator[bool]:
+        """
+        Hold doctors and devices for a block, so that no other call books them meanwhile (concurrent mode only; a no-op
+        yielding True otherwise). All of them are taken at once or none; a call may hold the same resources again
+        inside the block, and may wait for more only while it holds none.
+
+        Args:
+            resources (Iterable[tuple[str, str]]): ``(kind, name)`` keys (see `department_resources`, `follow_up_resources`).
+            blocking (bool, optional): Wait until every resource is free; otherwise give up at once. Defaults to True.
+
+        Yields:
+            bool: Whether the resources are held (always True when blocking).
+
+        Raises:
+            RuntimeError: If a call waits for resources while it holds others (it could deadlock).
+        """
+        if not self.concurrent:
+            yield True
+            return
+
+        keys, me = sorted(set(resources)), threading.get_ident()
+        busy = lambda: any(self._resource_owner.get(k, (me, 0))[0] != me for k in keys)
+        with self._resource_cond:
+            mine = {k for k, (owner, _) in self._resource_owner.items() if owner == me}
+            if blocking and mine and not set(keys) <= mine:
+                raise RuntimeError(colorstr("red", f"A call holding {sorted(mine)} must not wait for {keys}; try them without blocking."))
+            while blocking and busy():
+                self._resource_cond.wait()
+            held = not busy()
+            if held:
+                for k in keys:
+                    self._resource_owner[k] = (me, self._resource_owner.get(k, (me, 0))[1] + 1)
+        if not held:
+            yield False
+            return
+
+        try:
+            yield True
+        finally:
+            with self._resource_cond:
+                for k in keys:
+                    owner, count = self._resource_owner[k]
+                    if count > 1:
+                        self._resource_owner[k] = (owner, count - 1)
+                    else:
+                        del self._resource_owner[k]
+                self._resource_cond.notify_all()
+
+
+    def claim(self, patient: str, owner: Any = None) -> bool:
+        """
+        Mark a patient as handled by a call, so that other calls' events and the status sweep leave their bookings
+        alone (concurrent mode only; True otherwise). Claims of the same call nest.
+
+        Args:
+            patient (str): Patient name.
+            owner (Any, optional): The call; None for the current one (see `call_scope`). Defaults to None.
+
+        Returns:
+            bool: False if another call handles the patient.
+        """
+        if not self.concurrent:
+            return True
+        owner = owner if owner is not None else getattr(self._local, 'owner', None)
+        with self.state_lock:
+            holder, count = self._claims.get(patient, (owner, 0))
+            if holder is not owner:
+                return False
+            self._claims[patient] = (owner, count + 1)
+            return True
+
+
+    def release(self, patient: str, owner: Any = None) -> None:
+        """
+        Undo one `claim` of a patient.
+
+        Args:
+            patient (str): Patient name.
+            owner (Any, optional): The call; None for the current one (see `call_scope`). Defaults to None.
+        """
+        if not self.concurrent:
+            return
+        owner = owner if owner is not None else getattr(self._local, 'owner', None)
+        with self.state_lock:
+            holder, count = self._claims.get(patient, (None, 0))
+            if holder is not owner:
+                return
+            if count > 1:
+                self._claims[patient] = (owner, count - 1)
+            else:
+                del self._claims[patient]
+
+
+    def claimed_by_other(self, patient: str) -> bool:
+        """
+        Whether another call handles a patient (always False outside concurrent mode).
+
+        Args:
+            patient (str): Patient name.
+
+        Returns:
+            bool: True if another call holds a claim on the patient.
+        """
+        if not self.concurrent:
+            return False
+        holder = self._claims.get(patient)
+        return holder is not None and holder[0] is not getattr(self._local, 'owner', None)
+
+
+    def unclaimed(self, indices: list[int]) -> list[int]:
+        """
+        The bookings among `indices` whose patient no other call handles (all of them outside concurrent mode).
+
+        Args:
+            indices (list[int]): Indices into `patient_schedules`.
+
+        Returns:
+            list[int]: The free ones, in order.
+        """
+        if not self.concurrent:
+            return indices
+        return [i for i in indices if not self.claimed_by_other(self.patient_schedules[i]['patient'])]
+
+
+    @contextmanager
+    def engage(self, patient: str, resources: Iterable[tuple[str, str]], blocking: bool = True) -> Iterator[bool]:
+        """
+        Within the current call, take on another patient's booking: claim the patient (never waits) and hold the
+        resources the change may touch (see `claim`, `reserve`). A no-op yielding True outside concurrent mode.
+
+        Args:
+            patient (str): Patient name.
+            resources (Iterable[tuple[str, str]]): Resource keys.
+            blocking (bool, optional): Wait for busy resources; otherwise give up at once. Defaults to True.
+
+        Yields:
+            bool: Whether the patient and the resources are held; when False, nothing is.
+        """
+        if not self.claim(patient):
+            yield False
+            return
+        try:
+            with self.reserve(resources, blocking) as held:
+                yield held
+        finally:
+            self.release(patient)
+
+
+    @contextmanager
+    def call_scope(self, owner: Any, clock: str) -> Iterator[None]:
+        """
+        Run a concurrent call in this thread: it works at `clock`, moved on to the hospital time by its own bookings
+        (see `update_current_time`), and its claims are released at the end, when the statuses of its patients'
+        bookings catch up with the hospital time (see `update_patient_status`).
+
+        Args:
+            owner (Any): The call (claims made by the dispatcher for it name it, see `claim`).
+            clock (str): ISO time the call starts at.
+
+        Yields:
+            None: Nothing.
+        """
+        self._local.owner, self._local.clock = owner, clock
+        try:
+            yield
+        finally:
+            self._local.owner = self._local.clock = None
+            with self.state_lock:
+                released = [p for p, (holder, _) in self._claims.items() if holder is owner]
+                for patient in released:
+                    del self._claims[patient]
+                if released:
+                    self.update_patient_status()
 
 
     def _calculate_max_time_increment(self) -> float:
@@ -556,13 +821,14 @@ class HospitalEnvironment:
             verbose (bool, optional): Whether to log the result. Defaults to False.
         """
         if idx >= 0:
-            for turn, (i, _) in enumerate(self.waiting_list):
-                if i == idx:
-                    self._pop_waiting_list(turn, verbose)
-                    break
-            self.patient_schedules[idx]['status'] = SCHEDULE_STATUS['cancelled']
-            self.patient_schedules[idx]['last_updated_time'] = self.current_time
-            self.booking_num[self.patient_schedules[idx]['attending_physician']] -= 1
+            with self.state_lock:
+                for turn, (i, _) in enumerate(self.waiting_list):
+                    if i == idx:
+                        self._pop_waiting_list(turn, verbose)
+                        break
+                self.patient_schedules[idx]['status'] = SCHEDULE_STATUS['cancelled']
+                self.patient_schedules[idx]['last_updated_time'] = self.current_time
+                self.booking_num[self.patient_schedules[idx]['attending_physician']] -= 1
             if verbose:
                 log(f'{colorstr("[CANCELLED]")}: {self.patient_schedules[idx]} schedule is cancelled.')
     
@@ -577,11 +843,13 @@ class HospitalEnvironment:
         """
         if idx >= 0:
             requested_schedule = self.patient_schedules[idx]
-            if all(requested_schedule != s[1] for s in self.waiting_list):
-                requested_schedule['waiting_order'] = len(self.waiting_list)
-                self.waiting_list.append((idx, requested_schedule))
-                if verbose:
-                    log(f'{colorstr("[WAITING LIST ADDED]")}: {requested_schedule} schedule is appended to the waiting list.')
+            with self.state_lock:
+                added = all(requested_schedule != s[1] for s in self.waiting_list)
+                if added:
+                    requested_schedule['waiting_order'] = len(self.waiting_list)
+                    self.waiting_list.append((idx, requested_schedule))
+            if added and verbose:
+                log(f'{colorstr("[WAITING LIST ADDED]")}: {requested_schedule} schedule is appended to the waiting list.')
 
     
     def _pop_waiting_list(self, idx: Union[list[int], int], verbose: bool = False) -> None:
@@ -597,14 +865,15 @@ class HospitalEnvironment:
 
         if len(idx):
             idx = sorted(idx, reverse=True)
-            for _id in idx:
-                schedule = self.waiting_list.pop(_id)
-                schedule[1]['waiting_order'] = -1
-                if verbose:
-                    log(f'{colorstr("[WAITING LIST POPPED]")}: {schedule[1]} schedule is popped from the waiting list.')
-        
-            for i, (_, schedule) in enumerate(self.waiting_list):
-                schedule['waiting_order'] = i
+            with self.state_lock:
+                for _id in idx:
+                    schedule = self.waiting_list.pop(_id)
+                    schedule[1]['waiting_order'] = -1
+                    if verbose:
+                        log(f'{colorstr("[WAITING LIST POPPED]")}: {schedule[1]} schedule is popped from the waiting list.')
+            
+                for i, (_, schedule) in enumerate(self.waiting_list):
+                    schedule['waiting_order'] = i
 
 
     def update_fhir(self, fhir_resources: dict) -> None:
@@ -641,17 +910,22 @@ class HospitalEnvironment:
         """
         Advance the hospital time and refresh patient statuses.
 
+        In concurrent mode the hospital time never moves back, and a call that moves it (see `call_scope`) goes on at
+        the new hospital time.
+
         Args:
             new_time (Optional[str], optional): New ISO time; None advances by a random amount up to ``avg_gap`` hours. Defaults to None.
         """
-        if new_time is None:
-            min_iso_time = self.current_time
-            max_iso_time = (str_to_datetime(self.current_time) + timedelta(hours=self.avg_gap)).isoformat(timespec='seconds')
-            self.current_time = generate_random_iso_time_between(min_iso_time, max_iso_time)
+        with self.state_lock:
+            if new_time is None:
+                min_iso_time = self._current_time
+                max_iso_time = (str_to_datetime(self._current_time) + timedelta(hours=self.avg_gap)).isoformat(timespec='seconds')
+                self._current_time = generate_random_iso_time_between(min_iso_time, max_iso_time)
+            elif not self.concurrent or compare_iso_time(new_time, self._current_time):
+                self._current_time = new_time
             self.update_patient_status()
-        else:
-            self.current_time = new_time
-            self.update_patient_status()
+            if getattr(self._local, 'clock', None) is not None:
+                self._local.clock = self._current_time
 
     
     def _draw_no_show(self, schedule: dict) -> bool:
@@ -680,7 +954,7 @@ class HospitalEnvironment:
         if not starts:
             return False
         first = min(starts, key=str_to_datetime)
-        if compare_iso_time(first, self.current_time):     # Still ahead
+        if compare_iso_time(first, self._current_time):     # Still ahead
             return False
 
         missed = sum(1 for s in self.patient_schedules
@@ -695,7 +969,7 @@ class HospitalEnvironment:
             test['status'] = SCHEDULE_STATUS['no_show']
         schedule['no_show'] = {
             'missed_at': first,
-            'detected_at': self.current_time,
+            'detected_at': self._current_time,
             'rebook': NOSHOW_REBOOK_STATUS['pending'] if rebook else NOSHOW_REBOOK_STATUS['declined'],
         }
         log(f'{colorstr("[NO-SHOW]")}: {schedule["patient"]} missed the {schedule["visit_type"]} booking with '
@@ -729,62 +1003,51 @@ class HospitalEnvironment:
     def update_patient_status(self) -> None:
         """
         Update the status of each consultation and test from the current hospital time, drawing no-shows for the
-        bookings the clock has just reached; cancelled and missed bookings keep their status.
+        bookings the clock has just reached; cancelled and missed bookings keep their status, and so do, in concurrent
+        mode, the bookings of patients a call is handling, but for a new one (the sweep at the call's end updates
+        them, see `call_scope`).
         """
-        def _update_status(st_iso_time: Optional[str] = None, 
-                           tr_iso_time: Optional[str] = None,
-                           is_not_yet: Optional[bool] = False) -> str:
-            """
-            Update the status.
+        with self.state_lock:
+            now = self._current_time
+            for schedule in self.patient_schedules:
+                # Update doctor consultation status
+                if schedule.get('waiting_order', -1) < 0:
+                    schedule['waiting_order'] = -1
 
-            Args:
-                st_iso_time (Optional[str], optional): Start time of the schedule in ISO format. Defaults to None.
-                tr_iso_time (Optional[str], optional): End time of the schedule in ISO format. Defaults to None.
-                is_not_yet (Optional[bool], optional): Flag indicating if the schedule is not yet started. Defaults to False.
-
-            Returns:
-                str: The updated status of the schedule.
-            """
-            if is_not_yet:
-                return SCHEDULE_STATUS['not_yet']
-            else:
-                if compare_iso_time(self.current_time, tr_iso_time):
-                    return SCHEDULE_STATUS['completed']
-                elif compare_iso_time(st_iso_time, self.current_time):
-                    return SCHEDULE_STATUS['scheduled']
-                else: 
-                    return SCHEDULE_STATUS['in_progress']
-            
-        for schedule in self.patient_schedules:
-            # Update doctor consultation status
-            if schedule.get('waiting_order', -1) < 0:
-                schedule['waiting_order'] = -1
-
-            if schedule.get('status') in (SCHEDULE_STATUS['cancelled'], SCHEDULE_STATUS['no_show']):
-                continue
-            if self._draw_no_show(schedule):
-                continue
-
-            # To avoid None case of follow-up appointment
-            if schedule.get('schedule'):
-                tmp_st_iso_time = get_iso_time(schedule['schedule'][0], date=schedule['date'], utc_offset=self._utc_offset)
-                tmp_tr_iso_time = get_iso_time(schedule['schedule'][-1], date=schedule['date'], utc_offset=self._utc_offset)
-                schedule['status'] = _update_status(tmp_st_iso_time, tmp_tr_iso_time)
-            else:
-                schedule['status'] = _update_status(is_not_yet=True)
-
-            # Update test schedule status
-            for test_info in schedule.get('test') or []:
-                if test_info.get('status') == SCHEDULE_STATUS['cancelled']:
+                if schedule.get('status') in (SCHEDULE_STATUS['cancelled'], SCHEDULE_STATUS['no_show']):
                     continue
-                
-                # To avoid None case
-                if test_info.get('schedule'):
-                    tmp_st_iso_time = get_iso_time(test_info['schedule'][0], date=test_info['date'], utc_offset=self._utc_offset)
-                    tmp_tr_iso_time = get_iso_time(test_info['schedule'][-1], date=test_info['date'], utc_offset=self._utc_offset)
-                    test_info['status'] = _update_status(tmp_st_iso_time, tmp_tr_iso_time)
-                else:
-                    test_info['status'] = _update_status(is_not_yet=True)
+                if 'status' in schedule and self._claims and schedule.get('patient') in self._claims:
+                    continue    # A call is handling the patient (a new booking, which only that call makes, goes on)
+                if self._draw_no_show(schedule):
+                    continue
+
+                # The consultation (none for a follow-up whose slot was out of range), then each test
+                for item in [schedule, *(schedule.get('test') or [])]:
+                    if item is not schedule and item.get('status') == SCHEDULE_STATUS['cancelled']:
+                        continue
+                    item['status'] = self._status_at(now, item)
+
+
+    def _status_at(self, now: str, item: dict) -> str:
+        """
+        The status of a consultation or test at a time: not yet booked (no slot), scheduled, in progress or completed.
+
+        Args:
+            now (str): ISO time.
+            item (dict): A booking or one of its tests (``date``, ``schedule``).
+
+        Returns:
+            str: A `SCHEDULE_STATUS` value.
+        """
+        if not item.get('schedule'):
+            return SCHEDULE_STATUS['not_yet']
+        start = get_iso_time(item['schedule'][0], date=item['date'], utc_offset=self._utc_offset)
+        end = get_iso_time(item['schedule'][-1], date=item['date'], utc_offset=self._utc_offset)
+        if compare_iso_time(now, end):
+            return SCHEDULE_STATUS['completed']
+        if compare_iso_time(start, now):
+            return SCHEDULE_STATUS['scheduled']
+        return SCHEDULE_STATUS['in_progress']
 
 
     def _reset_variable(self) -> None:
@@ -808,12 +1071,13 @@ class HospitalEnvironment:
         """
         if status:
             self.update_fhir(fhir_resources)
-            self.patient_schedules.append(patient_schedule)
-            self.update_current_time()
-            
-            # To avoid None case of follow-up appointment
-            if patient_schedule['schedule']:
-                self.booking_num[patient_schedule['attending_physician']] += 1
+            with self.state_lock:
+                self.patient_schedules.append(patient_schedule)
+                self.update_current_time()
+                
+                # To avoid None case of follow-up appointment
+                if patient_schedule['schedule']:
+                    self.booking_num[patient_schedule['attending_physician']] += 1
 
         self._reset_variable()
  

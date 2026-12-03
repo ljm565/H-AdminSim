@@ -780,7 +780,35 @@ simulator = Simulator(
     task={'follow_up_visit_scheduling': fu_scheduling_task},
 )
 ##############################################################
+
+# 4.4. Concurrent staff: several staff simulate one hospital's patients at once
+# Pass a function that builds the tasks with new agents: each staff gets their own tasks and their own HospitalMAS,
+# while the hospital (calendar, clock, waiting list) is shared.
+def build_tasks():
+    staff_mas = HospitalMAS(init_mas_system(...))
+    return {
+        'first_visit_scheduling': OutpatientFirstScheduling(patient_model='gpt-5-nano', admin_staff_mas=staff_mas),
+        'follow_up_visit_scheduling': OutpatientFollowUpScheduling(patient_model='gpt-5-nano', admin_staff_mas=staff_mas),
+    }
+
+simulator = Simulator(
+    task=build_tasks,
+    num_staff=4,          # Staff talking with patients at once (default 1: one patient after another)
+    save_interval=10.0,   # Seconds between updates of the result file while the patients are simulated
+)
+##############################################################
 ```
+<details>
+<summary>How concurrent staff share the hospital</summary>
+
+- **Locks on what a booking may touch.** From the dialogue until the booking is made, a first-visit booking holds every doctor of the patient's department, and a follow-up booking holds the attending doctor and the devices of the required tests. Another staff who needs one of them waits; intake and bookings in other departments go on at the same time. The same holds for cancellations, rescheduling, waiting-list updates and no-show rebooking calls, and a patient is handled by one staff at a time.
+- **Time.** Each call works at the hospital time it started at, so its proposals are graded against the calendar as that staff sees it; its bookings move the hospital clock on. A follow-up is still called only after the patient's first visit has finished.
+- **Results.** The result file is rewritten (atomically: never half-written) as calls finish, at most every `save_interval` seconds, and at the end, on an error or on an interruption (which first waits for the calls in progress). Rows follow the order in which the calls finished. `resume=True` works as before.
+- **Limits.** Not supported with FHIR integration. A concurrent run is not reproducible from its seed (the order of calls depends on the LLMs' response times); `num_staff=1` runs exactly as before. All staff share the policies, so a custom policy must not keep per-call state on itself.
+- **CLI.** `python src/run/agent_simulate.py ... --num_staff 4` (one hospital file per worker with `--num_workers`, several staff within each).
+</details>
+
+&nbsp;
 ```python
 # Run the initialized simulator
 simulator.run(

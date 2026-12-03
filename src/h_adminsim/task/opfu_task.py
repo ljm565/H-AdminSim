@@ -241,6 +241,41 @@ class OutpatientFollowUpScheduling(OutpatientTask):
         )
 
 
+    @staticmethod
+    def _cancellable(schedule: dict) -> bool:
+        """
+        Whether a patient may call to cancel a booking: a follow-up booking that carries prescribed tests ('not_yet'
+        covers bookings whose follow-up slot was out of range).
+
+        Args:
+            schedule (dict): A booking in `patient_schedules`.
+
+        Returns:
+            bool: True if the booking can be cancelled.
+        """
+        return schedule['visit_type'] == 'follow_up_visit' \
+            and schedule['status'] in (SCHEDULE_STATUS['scheduled'], SCHEDULE_STATUS['not_yet']) \
+            and bool(schedule.get('test'))
+
+
+    @staticmethod
+    def _reschedulable(schedule: dict, waiting_list: list) -> bool:
+        """
+        Whether a patient may call to move a booking earlier: a cancellable one (see `_cancellable`) whose every test is
+        still scheduled (none performed) and that is not already waiting.
+
+        Args:
+            schedule (dict): A booking in `patient_schedules`.
+            waiting_list (list): `HospitalEnvironment.waiting_list`.
+
+        Returns:
+            bool: True if the booking can be moved.
+        """
+        return OutpatientFollowUpScheduling._cancellable(schedule) \
+            and all(t.get('status') == SCHEDULE_STATUS['scheduled'] for t in schedule['test']) \
+            and all(schedule != s[1] for s in waiting_list)
+
+
     def cancellation_request(self,
                              doctor_information: dict,
                              test_information: dict,
@@ -263,12 +298,10 @@ class OutpatientFollowUpScheduling(OutpatientTask):
             tuple[dict, dict, Optional[dict]]: Updated doctor information, test information, and the result dictionary
                                                (None if nothing to cancel).
         """
-        # Candidates are follow-up bookings that carry prescribed tests ('not_yet' covers bookings whose follow-up slot was out of range)
-        if idx is None:
-            candidate_idx = [i for i, schedule in enumerate(environment.patient_schedules)
-                             if schedule['visit_type'] == 'follow_up_visit'
-                             and schedule['status'] in (SCHEDULE_STATUS['scheduled'], SCHEDULE_STATUS['not_yet'])
-                             and schedule.get('test')]
+        picked = idx is None
+        if picked:
+            candidate_idx = environment.unclaimed([i for i, schedule in enumerate(environment.patient_schedules)
+                                                   if OutpatientFollowUpScheduling._cancellable(schedule)])
             idx = random.choice(candidate_idx) if len(candidate_idx) else -1
 
         if idx >= 0:
@@ -276,47 +309,51 @@ class OutpatientFollowUpScheduling(OutpatientTask):
             cancelled_schedule = environment.patient_schedules[idx]
             patient = cancelled_schedule['patient']
             doctor = cancelled_schedule['attending_physician']
+            with environment.engage(patient, environment.booking_resources(cancelled_schedule)) as held:
+                # Another call took the patient on, or changed the booking, since it was picked
+                if not held or (picked and not OutpatientFollowUpScheduling._cancellable(cancelled_schedule)):
+                    return doctor_information, test_information, None
 
-            # Initialize simulation environment for cancellation
-            sim_environment = self._init_simulation(
-                system_prompt_path=self.cancel_patient_system_prompt_path,
-                environment=environment,
-                additional_patient_conditions={
-                    'patient_name': patient,
-                    'doctor_name': doctor,
-                }
-            )
-
-            # Test cancellation simulation
-            doctor_information, test_information, result_dict = run_with_retry(
-                sim_environment.test_canceling_simulate,
-                gt_idx=idx,
-                doctor_information=doctor_information,
-                test_device_information=test_information,
-                patient_schedules=environment.patient_schedules,
-                verbose=verbose,
-                max_inferences=self.max_inferences,
-                patient_kwargs=self.patient_reasoning_kwargs,
-                staff_kwargs=self.staff_reasoning_kwargs,
-                max_retries=self.max_retries,
-            )
-
-            # Successfully cancelled
-            if result_dict['status'][0] is not False:   # No GT and correct case
-                # Update waiting list due to the freed slots
-                doctor_information, test_information, rs_result_dict = self.automatic_waiting_list_update(
-                    sim_environment=sim_environment,
+                # Initialize simulation environment for cancellation
+                sim_environment = self._init_simulation(
+                    system_prompt_path=self.cancel_patient_system_prompt_path,
                     environment=environment,
-                    doctor_information=doctor_information,
-                    test_information=test_information,
+                    additional_patient_conditions={
+                        'patient_name': patient,
+                        'doctor_name': doctor,
+                    }
                 )
 
-                # Update result dictionary
-                for key in result_dict.keys():
-                    if len(rs_result_dict[key]):
-                        result_dict[key].append(tuple(rs_result_dict[key]))
+                # Test cancellation simulation
+                doctor_information, test_information, result_dict = run_with_retry(
+                    sim_environment.test_canceling_simulate,
+                    gt_idx=idx,
+                    doctor_information=doctor_information,
+                    test_device_information=test_information,
+                    patient_schedules=environment.patient_schedules,
+                    verbose=verbose,
+                    max_inferences=self.max_inferences,
+                    patient_kwargs=self.patient_reasoning_kwargs,
+                    staff_kwargs=self.staff_reasoning_kwargs,
+                    max_retries=self.max_retries,
+                )
 
-            return doctor_information, test_information, result_dict
+                # Successfully cancelled
+                if result_dict['status'][0] is not False:   # No GT and correct case
+                    # Update waiting list due to the freed slots
+                    doctor_information, test_information, rs_result_dict = self.automatic_waiting_list_update(
+                        sim_environment=sim_environment,
+                        environment=environment,
+                        doctor_information=doctor_information,
+                        test_information=test_information,
+                    )
+
+                    # Update result dictionary
+                    for key in result_dict.keys():
+                        if len(rs_result_dict[key]):
+                            result_dict[key].append(tuple(rs_result_dict[key]))
+
+                return doctor_information, test_information, result_dict
 
         return doctor_information, test_information, None
                 
@@ -344,15 +381,10 @@ class OutpatientFollowUpScheduling(OutpatientTask):
                                                (None if no request was made).
         """
         result_dict = init_result_dict()
-        # Candidates: follow-up bookings whose every test is still scheduled (none performed), not already waiting
-        # ('not_yet' covers bookings whose follow-up slot was out of range; the per-test check still excludes performed tests)
-        if idx is None:
-            candidate_idx = [i for i, schedule in enumerate(environment.patient_schedules)
-                             if schedule['visit_type'] == 'follow_up_visit'
-                             and schedule['status'] in (SCHEDULE_STATUS['scheduled'], SCHEDULE_STATUS['not_yet'])
-                             and schedule.get('test')
-                             and all(t.get('status') == SCHEDULE_STATUS['scheduled'] for t in schedule['test'])
-                             and all(schedule != s[1] for s in environment.waiting_list)]
+        picked = idx is None
+        if picked:
+            candidate_idx = environment.unclaimed([i for i, schedule in enumerate(environment.patient_schedules)
+                                                   if OutpatientFollowUpScheduling._reschedulable(schedule, environment.waiting_list)])
             idx = random.choice(candidate_idx) if len(candidate_idx) else -1
 
         if idx >= 0:
@@ -360,37 +392,41 @@ class OutpatientFollowUpScheduling(OutpatientTask):
             requested_schedule = environment.patient_schedules[idx]
             patient = requested_schedule['patient']
             doctor = requested_schedule['attending_physician']
+            with environment.engage(patient, environment.booking_resources(requested_schedule)) as held:
+                # Another call took the patient on, or changed the booking, since it was picked
+                if not held or (picked and not OutpatientFollowUpScheduling._reschedulable(requested_schedule, environment.waiting_list)):
+                    return doctor_information, test_information, None
 
-            # Initialize simulation environment for rescheduling request
-            sim_environment = self._init_simulation(
-                system_prompt_path=self.reschedule_patient_system_prompt_path,
-                environment=environment,
-                additional_patient_conditions={
-                    'patient_name': patient,
-                    'doctor_name': doctor,
-                }
-            )
+                # Initialize simulation environment for rescheduling request
+                sim_environment = self._init_simulation(
+                    system_prompt_path=self.reschedule_patient_system_prompt_path,
+                    environment=environment,
+                    additional_patient_conditions={
+                        'patient_name': patient,
+                        'doctor_name': doctor,
+                    }
+                )
 
-            # Rescheduling request simulation
-            doctor_information, test_information, result_dict = run_with_retry(
-                sim_environment.test_rescheduling_simulate,
-                gt_idx=idx,
-                doctor_information=doctor_information,
-                test_device_information=test_information,
-                patient_schedules=environment.patient_schedules,
-                verbose=verbose,
-                max_inferences=self.max_inferences,
-                patient_kwargs=self.patient_reasoning_kwargs,
-                staff_kwargs=self.staff_reasoning_kwargs,
-                max_retries=self.max_retries,
-            )
+                # Rescheduling request simulation
+                doctor_information, test_information, result_dict = run_with_retry(
+                    sim_environment.test_rescheduling_simulate,
+                    gt_idx=idx,
+                    doctor_information=doctor_information,
+                    test_device_information=test_information,
+                    patient_schedules=environment.patient_schedules,
+                    verbose=verbose,
+                    max_inferences=self.max_inferences,
+                    patient_kwargs=self.patient_reasoning_kwargs,
+                    staff_kwargs=self.staff_reasoning_kwargs,
+                    max_retries=self.max_retries,
+                )
 
-            # Successfully rescheduled -> book the new (earlier) schedule
-            if result_dict['status'][0] is not False:   # No GT and correct case
-                if 'patient' in result_dict['pred'][0]:
-                    self._book_schedule(True, result_dict['pred'][0], doctor_information, test_information, environment)
+                # Successfully rescheduled -> book the new (earlier) schedule
+                if result_dict['status'][0] is not False:   # No GT and correct case
+                    if 'patient' in result_dict['pred'][0]:
+                        self._book_schedule(True, result_dict['pred'][0], doctor_information, test_information, environment)
 
-            return doctor_information, test_information, result_dict
+                return doctor_information, test_information, result_dict
 
         return doctor_information, test_information, None
 
@@ -465,64 +501,68 @@ class OutpatientFollowUpScheduling(OutpatientTask):
             'test': None,
             'patient_intention': None,
         }
-        sim_environment = self._init_simulation(
-            system_prompt_path=self.noshow_rebook_patient_system_prompt_path,
-            environment=environment,
-            additional_patient_conditions={
-                'doctor': gt_data[0]['attending_physician'],
-                'tests': [f"{i+1}. {code_to_test_name[test['code']]}" for i, test in enumerate(gt_data[0]['test'])],
-                'preference': missed['preference'],
-                'preference_desc': OPFU_PREFERENCE_PHRASE_PATIENT[missed['preference']],
-                'name': gt['patient'],
-                'gender': gt['gender'],
-                'birth_date': gt['birthDate'],
-                'telecom': gt['telecom'][0]['value'],
-                'personal_id': gt['identifier'][0]['value'],
-                'address': gt['address'][0]['text'],
-                'occupation': gt['occupation'],
-                'distance': gt['distance'],
-                'unavailable': describe_unavailable(unavailable),
-            },
-        )
+        # Concurrent staff: the doctor and the devices of the missed and the new tests are held until the booking
+        resources = environment.booking_resources(missed) + \
+            environment.follow_up_resources(missed['attending_physician'], [test['code'] for test in gt['required_tests']])
+        with environment.reserve(resources):
+            sim_environment = self._init_simulation(
+                system_prompt_path=self.noshow_rebook_patient_system_prompt_path,
+                environment=environment,
+                additional_patient_conditions={
+                    'doctor': gt_data[0]['attending_physician'],
+                    'tests': [f"{i+1}. {code_to_test_name[test['code']]}" for i, test in enumerate(gt_data[0]['test'])],
+                    'preference': missed['preference'],
+                    'preference_desc': OPFU_PREFERENCE_PHRASE_PATIENT[missed['preference']],
+                    'name': gt['patient'],
+                    'gender': gt['gender'],
+                    'birth_date': gt['birthDate'],
+                    'telecom': gt['telecom'][0]['value'],
+                    'personal_id': gt['identifier'][0]['value'],
+                    'address': gt['address'][0]['text'],
+                    'occupation': gt['occupation'],
+                    'distance': gt['distance'],
+                    'unavailable': describe_unavailable(unavailable),
+                },
+            )
 
-        # The call tells the hospital the patient will not come: free what is still ahead of the missed booking
-        doctor_information = sim_environment.rules.release_missed_schedule(doctor_information, test_information, missed)
+            # The call tells the hospital the patient will not come: free what is still ahead of the missed booking
+            doctor_information = sim_environment.rules.release_missed_schedule(doctor_information, test_information, missed)
 
-        doctor_information, test_information, result_dict, token_usage = run_with_retry(
-            sim_environment.test_scheduling_simulate,
-            gt_data=gt_data,
-            staff_known_data=staff_known_data,
-            doctor_information=doctor_information,
-            test_device_information=test_information,
-            verbose=verbose,
-            patient_kwargs=self.patient_reasoning_kwargs,
-            staff_kwargs=self.staff_reasoning_kwargs,
-            max_retries=self.max_retries,
-        )
-        self.save_token_data(
-            token_usage['patient_token'],
-            token_usage['admin_staff_token'],
-        )
+            doctor_information, test_information, result_dict, token_usage = run_with_retry(
+                sim_environment.test_scheduling_simulate,
+                gt_data=gt_data,
+                staff_known_data=staff_known_data,
+                doctor_information=doctor_information,
+                test_device_information=test_information,
+                verbose=verbose,
+                patient_kwargs=self.patient_reasoning_kwargs,
+                staff_kwargs=self.staff_reasoning_kwargs,
+                max_retries=self.max_retries,
+            )
+            self.save_token_data(
+                token_usage['patient_token'],
+                token_usage['admin_staff_token'],
+            )
 
-        prediction, status, status_code = \
-            result_dict['pred'][0], result_dict['status'][0], result_dict['status_code'][0]
-        if status:
-            prediction['rebook_of'] = rebook
-        log(f'{colorstr("[NO-SHOW REBOOK]")}: {missed["patient"]} -> {status_code}')
-        if verbose:
-            log(f'Pred  : {prediction}')
-            log(f'Status: {status_code}')
-            log(f'Final Status: {status_code}\n\n\n')
+            prediction, status, status_code = \
+                result_dict['pred'][0], result_dict['status'][0], result_dict['status_code'][0]
+            if status:
+                prediction['rebook_of'] = rebook
+            log(f'{colorstr("[NO-SHOW REBOOK]")}: {missed["patient"]} -> {status_code}')
+            if verbose:
+                log(f'Pred  : {prediction}')
+                log(f'Status: {status_code}')
+                log(f'Final Status: {status_code}\n\n\n')
 
-        self._book_schedule(
-            status=status,
-            prediction=prediction,
-            doctor_information=doctor_information,
-            test_information=test_information,
-            environment=environment
-        )
-        agent_test_data['doctor'] = doctor_information
-        agent_test_data['test'] = test_information
+            self._book_schedule(
+                status=status,
+                prediction=prediction,
+                doctor_information=doctor_information,
+                test_information=test_information,
+                environment=environment
+            )
+            agent_test_data['doctor'] = doctor_information
+            agent_test_data['test'] = test_information
 
         for key in result_dict.keys():
             results[key] += result_dict[key]
@@ -769,61 +809,64 @@ class OutpatientFollowUpScheduling(OutpatientTask):
         preference = gt_data[0].get('preference')
         preference_desc = OPFU_PREFERENCE_PHRASE_PATIENT[preference]
         required_test_desc = [f"{i+1}. {code_to_test_name[test['code']]}" for i, test in enumerate(gt_data[0]['test'])]
-        sim_environment = self._init_simulation(
-            system_prompt_path=self.schedule_patient_system_prompt_path,
-            environment=environment,
-            additional_patient_conditions={
-                'doctor': gt_data[0]['attending_physician'],
-                'tests': required_test_desc,
-                'preference': preference,
-                'preference_desc': preference_desc,
-                'name': gt['patient'],
-                'gender': gt['gender'],
-                'birth_date': gt['birthDate'],
-                'telecom': gt['telecom'][0]['value'],
-                'personal_id': gt['identifier'][0]['value'],
-                'address': gt['address'][0]['text'],
-                'occupation': gt['occupation'],
-                'distance': gt['distance'],
-                'unavailable': describe_unavailable(gt['unavailable']),
-            },
-        )
+        # Concurrent staff: the attending doctor and the tests' devices are held from the dialogue to the booking
+        # (see `HospitalEnvironment.reserve`)
+        with environment.reserve(environment.follow_up_resources(attending_physician, [test['code'] for test in required_test_list])):
+            sim_environment = self._init_simulation(
+                system_prompt_path=self.schedule_patient_system_prompt_path,
+                environment=environment,
+                additional_patient_conditions={
+                    'doctor': gt_data[0]['attending_physician'],
+                    'tests': required_test_desc,
+                    'preference': preference,
+                    'preference_desc': preference_desc,
+                    'name': gt['patient'],
+                    'gender': gt['gender'],
+                    'birth_date': gt['birthDate'],
+                    'telecom': gt['telecom'][0]['value'],
+                    'personal_id': gt['identifier'][0]['value'],
+                    'address': gt['address'][0]['text'],
+                    'occupation': gt['occupation'],
+                    'distance': gt['distance'],
+                    'unavailable': describe_unavailable(gt['unavailable']),
+                },
+            )
     
-        # Simulate the main scheduling task
-        doctor_information, test_information, result_dict, token_usage = run_with_retry(
-            sim_environment.test_scheduling_simulate,
-            gt_data=gt_data,
-            staff_known_data=staff_known_data,
-            doctor_information=doctor_information,
-            test_device_information=test_information,
-            verbose=verbose,
-            patient_kwargs=self.patient_reasoning_kwargs,
-            staff_kwargs=self.staff_reasoning_kwargs,
-            max_retries=self.max_retries,
-        )
-        self.save_token_data(
-            token_usage['patient_token'], 
-            token_usage['admin_staff_token'], 
-        )
+            # Simulate the main scheduling task
+            doctor_information, test_information, result_dict, token_usage = run_with_retry(
+                sim_environment.test_scheduling_simulate,
+                gt_data=gt_data,
+                staff_known_data=staff_known_data,
+                doctor_information=doctor_information,
+                test_device_information=test_information,
+                verbose=verbose,
+                patient_kwargs=self.patient_reasoning_kwargs,
+                staff_kwargs=self.staff_reasoning_kwargs,
+                max_retries=self.max_retries,
+            )
+            self.save_token_data(
+                token_usage['patient_token'], 
+                token_usage['admin_staff_token'], 
+            )
 
-        prediction, status, status_code = \
-            result_dict['pred'][0], result_dict['status'][0], result_dict['status_code'][0]
+            prediction, status, status_code = \
+                result_dict['pred'][0], result_dict['status'][0], result_dict['status_code'][0]
         
-        if verbose:
-            log(f'Pred  : {prediction}')
-            log(f'Status: {status_code}')
-            log(f'Final Status: {status_code}\n\n\n')
+            if verbose:
+                log(f'Pred  : {prediction}')
+                log(f'Status: {status_code}')
+                log(f'Final Status: {status_code}\n\n\n')
 
-        # Update the simulation environment and the doctor information in the agent test data
-        self._book_schedule(
-            status=status,
-            prediction=prediction,
-            doctor_information=doctor_information,
-            test_information=test_information,
-            environment=environment
-        )
-        agent_test_data['doctor'] = doctor_information
-        agent_test_data['test'] = test_information
+            # Update the simulation environment and the doctor information in the agent test data
+            self._book_schedule(
+                status=status,
+                prediction=prediction,
+                doctor_information=doctor_information,
+                test_information=test_information,
+                environment=environment
+            )
+            agent_test_data['doctor'] = doctor_information
+            agent_test_data['test'] = test_information
 
         # Append results
         for key in result_dict.keys():

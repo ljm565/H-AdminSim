@@ -1,9 +1,12 @@
 import os
+import time
 import random
+import threading
 import numpy as np
 from datetime import timedelta
-from typing import Callable, Optional
-from decimal import Decimal, getcontext
+from typing import Callable, Optional, Union
+from decimal import Context, Decimal, getcontext, setcontext
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from h_adminsim.task.op_task import OutpatientTask
 from h_adminsim.task.opfv_task import OutpatientFirstIntake, OutpatientFirstScheduling
@@ -32,19 +35,24 @@ class Simulator:
 
 
     def __init__(self,
-                 task: dict,
+                 task: Union[dict, Callable[[], dict]],
                  simulation_start_day_before: float = 3,
                  fhir_integration: bool = False,
                  fhir_url: Optional[str] = None,
                  fhir_max_connection_retries: int = 5,
                  random_seed: int = 9999,
-                 max_patients: Optional[int] = None):
+                 max_patients: Optional[int] = None,
+                 num_staff: int = 1,
+                 save_interval: float = 10.0):
         """
         Set up the simulator.
 
         Args:
-            task (dict): ``{task name: task}`` for ``first_visit_intake``, ``first_visit_scheduling`` and/or
-                         ``follow_up_visit_scheduling``.
+            task (Union[dict, Callable[[], dict]]): ``{task name: task}`` for ``first_visit_intake``,
+                                                    ``first_visit_scheduling`` and/or ``follow_up_visit_scheduling``,
+                                                    or a function that builds such a dictionary with new agents (a new
+                                                    `HospitalMAS`) on every call, once per staff; `num_staff` above 1
+                                                    needs the function.
             simulation_start_day_before (float, optional): Days before the data's start date at which the simulation
                                                            clock starts. Defaults to 3.
             fhir_integration (bool, optional): Whether to sync with a FHIR server. Defaults to False.
@@ -55,12 +63,28 @@ class Simulator:
                                                     the seeded shuffle, so a smaller run follows a larger one's
                                                     order; with first visits, a patient's follow-up comes along with
                                                     the first visit. None simulates every patient. Defaults to None.
+            num_staff (int, optional): Staff simulating a hospital's patients at once, each with their own agents. A
+                                       booking holds the doctors and devices it may touch from its dialogue until it is
+                                       made, so patients who compete for them wait their turn, and each call works at
+                                       the hospital time it started at. 1 simulates the patients one after another.
+                                       Defaults to 1.
+            save_interval (float, optional): Seconds between saves of a hospital's result file while it is simulated
+                                             (0: after every patient); it is saved at the end and on an error or an
+                                             interruption too. Defaults to 10.0.
 
         Raises:
-            ValueError: If `max_patients` is below 1.
+            ValueError: If `max_patients` or `num_staff` is below 1, or if `num_staff` is above 1 with FHIR
+                        integration, without a task-building function, or with staff who share agents.
         """
         if max_patients is not None and max_patients < 1:
             raise ValueError(f'max_patients must be at least 1 (or None for every patient), got {max_patients}.')
+        if num_staff < 1:
+            raise ValueError(f'num_staff must be at least 1, got {num_staff}.')
+        if num_staff > 1 and fhir_integration:
+            raise ValueError('Concurrent staff (num_staff > 1) are not supported with FHIR integration.')
+        if num_staff > 1 and not callable(task):
+            raise ValueError('With num_staff > 1, `task` must be a function that builds the task dictionary, so that '
+                             'each staff has their own agents.')
 
         # Initialize
         getcontext().prec = 10
@@ -68,9 +92,21 @@ class Simulator:
         self.fhir_integration = fhir_integration
         self.fhir_url = fhir_url if self.fhir_integration else None
         self.fhir_max_connection_retries = fhir_max_connection_retries
-        self.task = self._init_task(task)
+        self.staff = [self._init_task(task() if callable(task) else task) for _ in range(num_staff)]
+        self.task = self.staff[0]
+        self.num_staff = num_staff
+        self.save_interval = save_interval
         self.random_seed = random_seed
         self.max_patients = max_patients
+        self._results_lock = threading.Lock()
+        self._last_save = 0.0
+
+        # Each staff talks to their own patients, so no two of them may share a staff MAS
+        mas = [{id(t.admin_staff_mas) for t in staff.values()} for staff in self.staff]
+        if len(set().union(*mas)) != sum(len(m) for m in mas):
+            raise ValueError('`task` must build new agents (a new HospitalMAS) on every call: each staff talks to their own patients.')
+        if any(staff.keys() != self.task.keys() for staff in self.staff):
+            raise ValueError('`task` must build the same tasks on every call.')
 
         # No-shows per visit type, drawn by the environment and rebooked through that visit type's scheduling task
         self.noshow = {visit_type: self.task[name].noshow for visit_type, name in Simulator.NOSHOW_TASKS.items()
@@ -340,8 +376,9 @@ class Simulator:
             'status': SCHEDULE_STATUS['completed'],
             'is_virtual': True,
         }
-        environment.patient_schedules.append(virtual)
-        environment.booking_num[doctor] += 1
+        with environment.state_lock:
+            environment.patient_schedules.append(virtual)
+            environment.booking_num[doctor] += 1
         doctor_info['schedule'].setdefault(past_date, []).append(past_slot)
         doctor_info['schedule'][past_date].sort()
 
@@ -490,9 +527,21 @@ class Simulator:
             agent_results (dict): `{task: {key: [...]}}` columnar results.
             metadata (Optional[dict], optional): Run metadata stored under `_metadata` in both files. Defaults to None.
         """
-        agent_results = encode_non_finite(agent_results)
+        Simulator._write_agent_results(save_path, encode_non_finite(agent_results), metadata)
+
+
+    @staticmethod
+    def _write_agent_results(save_path: str, agent_results: dict, metadata: Optional[dict] = None) -> None:
+        """
+        Write results already made safe to save (see `encode_non_finite`) as `_save_agent_results` does.
+
+        Args:
+            save_path (str): Path to the columnar result JSON.
+            agent_results (dict): Encoded `{task: {key: [...]}}` columnar results.
+            metadata (Optional[dict], optional): Run metadata stored under `_metadata` in both files. Defaults to None.
+        """
         columnar = {**agent_results, '_metadata': metadata} if metadata is not None else agent_results
-        json_save_fast(save_path, columnar)
+        json_save_fast(save_path, columnar, atomic=True)     # Rewritten during the run (see `_checkpoint`)
 
         grouped = {}
         for task, columns in agent_results.items():
@@ -506,7 +555,7 @@ class Simulator:
         if metadata is not None:
             grouped['_metadata'] = metadata
         root, ext = os.path.splitext(save_path)
-        json_save_fast(f"{root}_grouped{ext}", grouped)
+        json_save_fast(f"{root}_grouped{ext}", grouped, atomic=True)
 
 
     def _collect_metadata(self, environment: HospitalEnvironment) -> dict:
@@ -561,7 +610,46 @@ class Simulator:
             agent_results[Simulator.VIRTUAL_FIRST_VISIT_KEY] = virtual_first_visits
 
 
+    def _merge_result(self, agent_results: dict, task_name: str, result: dict) -> None:
+        """
+        Append one task call's result columns to the results (under the results lock, as staff finish at once).
+
+        Args:
+            agent_results (dict): Columnar results; mutated in place.
+            task_name (str): The task's name.
+            result (dict): The call's result columns.
+        """
+        with self._results_lock:
+            agent_results.setdefault(task_name, init_result_dict())
+            for k in result:
+                agent_results[task_name][k] += result[k]
+
+
+    def _checkpoint(self, save_path: str, agent_results: dict, environment: HospitalEnvironment) -> None:
+        """
+        Save the results so far while a hospital is simulated, at most once every `save_interval` seconds, so that an
+        interrupted run can resume from them (calls in progress are not in them yet).
+
+        Args:
+            save_path (str): Path to the columnar result JSON.
+            agent_results (dict): Columnar results so far.
+            environment (HospitalEnvironment): Hospital environment.
+        """
+        if time.monotonic() - self._last_save < self.save_interval:
+            return
+
+        # Copy under both locks: staff merge results and change the bookings the results hold
+        with self._results_lock, environment.state_lock:
+            snapshot = {task: columns if task.startswith('_') else {k: list(v) for k, v in columns.items()}
+                        for task, columns in agent_results.items()}
+            Simulator._record_virtual_first_visits(snapshot, environment)
+            snapshot = encode_non_finite(snapshot)
+        Simulator._write_agent_results(save_path, snapshot, metadata=self._collect_metadata(environment))
+        self._last_save = time.monotonic()
+
+
     def _rebook_no_show(self,
+                        staff: dict,
                         idx: int,
                         patient_data: dict,
                         agent_simulation_data: dict,
@@ -574,6 +662,7 @@ class Simulator:
         event, not a visit.
 
         Args:
+            staff (dict): The tasks of the staff taking the call.
             idx (int): Index of the no-show booking in `environment.patient_schedules`.
             patient_data (dict): `{visit type: {patient_name: (gt, test_data)}}` of the run's patients.
             agent_simulation_data (dict): Static simulation data; its doctor / test schedules are updated in place.
@@ -582,14 +671,235 @@ class Simulator:
             verbose (bool, optional): Whether to print detailed logs. Defaults to False.
         """
         missed = environment.patient_schedules[idx]
-        task = self.task[Simulator.NOSHOW_TASKS[missed['visit_type']]]
+        task = staff[Simulator.NOSHOW_TASKS[missed['visit_type']]]
         data_pair = patient_data[missed['visit_type']][missed['patient']]
         result = task(data_pair, agent_simulation_data, agent_results, environment, verbose, noshow_idx=idx)
         environment.close_rebook(idx)
+        self._merge_result(agent_results, task.name, result)
 
-        agent_results.setdefault(task.name, init_result_dict())
-        for k in result:
-            agent_results[task.name][k] += result[k]
+
+    def _simulate_patient(self,
+                          staff: dict,
+                          gt: dict,
+                          test_data: dict,
+                          agent_simulation_data: dict,
+                          agent_results: dict,
+                          done_patients: dict,
+                          environment: HospitalEnvironment,
+                          verbose: bool = False) -> bool:
+        """
+        Run a patient's tasks for their visit with one staff (first visit: intake, then scheduling; follow-up:
+        scheduling), skipping those a resumed run already did, and append each result as it comes.
+
+        Args:
+            staff (dict): The tasks of the staff taking the patient.
+            gt (dict): The patient's ground truth.
+            test_data (dict): The patient's simulation data.
+            agent_simulation_data (dict): Static simulation data; its doctor / test schedules are updated in place.
+            agent_results (dict): Columnar results; mutated in place.
+            done_patients (dict): ``{task name: patient names}`` a resumed run already did.
+            environment (HospitalEnvironment): Hospital environment.
+            verbose (bool, optional): Whether to print detailed logs. Defaults to False.
+
+        Returns:
+            bool: Whether any task ran for the patient.
+        """
+        # Make a task queue
+        task_queue = list()
+        if test_data['visit_type'] == 'first_visit':
+            if 'first_visit_intake' in staff:
+                task_queue.append(staff['first_visit_intake'])
+            if 'first_visit_scheduling' in staff:
+                task_queue.append(staff['first_visit_scheduling'])
+        elif test_data['visit_type'] == 'follow_up_visit':
+            if 'follow_up_visit_scheduling' in staff:
+                task_queue.append(staff['follow_up_visit_scheduling'])
+
+        simulated, ran = False, set()
+        for task in task_queue:
+            if task.name in done_patients and gt['patient'] in done_patients[task.name]:
+                continue
+
+            # Seed a virtual past first-visit when running follow-up only (holding the doctor whose calendar it takes)
+            if task.name == 'follow_up_visit_scheduling':
+                with environment.reserve([('doctor', gt['attending_physician'])]):
+                    seeded = Simulator._seed_virtual_first_visit(gt, agent_simulation_data, environment)
+                if not seeded:
+                    continue
+
+            # Simulation results (scheduling carries on the intake's conversation only when the intake ran
+            # here, not before a resume)
+            handover = {'intake_executed': 'first_visit_intake' in ran} if task.name == 'first_visit_scheduling' else {}
+            result = task((gt, test_data), agent_simulation_data, agent_results, environment, verbose, **handover)
+            simulated = True
+            ran.add(task.name)
+            self._merge_result(agent_results, task.name, result)
+        return simulated
+
+
+    @staticmethod
+    def _next_call(environment: HospitalEnvironment, first_queue: list, ready: list, busy: set) -> Optional[dict]:
+        """
+        The next call for a free staff: a pending no-show rebooking call first (a patient who missed their booking
+        calls before the next patient comes in), else a patient drawn from the first-visit queue and the ready
+        follow-ups in proportion to their sizes. Patients already in a call are left for later.
+
+        Args:
+            environment (HospitalEnvironment): Hospital environment.
+            first_queue (list): First-visit `(gt, test_data)` pairs not yet simulated; a chosen one is popped.
+            ready (list): Follow-up `(gt, test_data)` pairs eligible now; a chosen one is popped.
+            busy (set): Names of the patients in a call.
+
+        Returns:
+            Optional[dict]: ``{'kind': 'rebook', 'idx', 'patient', 'visit_type'}`` or ``{'kind': 'patient', 'gt',
+                            'test_data', 'patient', 'visit_type'}``; None when no call can be made now.
+        """
+        def available(name: str) -> bool:
+            return name not in busy and not environment.claimed_by_other(name)
+
+        for idx in environment.pending_rebooks():
+            missed = environment.patient_schedules[idx]
+            if available(missed['patient']):
+                return {'kind': 'rebook', 'idx': idx, 'patient': missed['patient'], 'visit_type': missed['visit_type']}
+
+        free_ready = [k for k, (gt, _) in enumerate(ready) if available(gt['patient'])]
+        if not first_queue and not free_ready:
+            return None
+
+        n_first, n_ready = len(first_queue), len(free_ready)
+        pick_followup = bool(free_ready) and (n_first == 0 or random.random() < n_ready / (n_first + n_ready))
+        gt, test_data = ready.pop(free_ready[random.randrange(n_ready)]) if pick_followup else first_queue.pop(0)
+        return {'kind': 'patient', 'gt': gt, 'test_data': test_data, 'patient': gt['patient'], 'visit_type': test_data['visit_type']}
+
+
+    @staticmethod
+    def _init_staff_thread(context: Context) -> None:
+        """
+        Give a staff thread the decimal context of the thread that runs the simulator (time slots rely on its precision).
+
+        Args:
+            context (Context): The context to copy.
+        """
+        setcontext(context.copy())
+
+
+    @staticmethod
+    def _in_call(environment: HospitalEnvironment, owner: object, clock: str, fn: Callable, *args) -> bool:
+        """
+        Run a call in a staff thread (see `HospitalEnvironment.call_scope`).
+
+        Args:
+            environment (HospitalEnvironment): Hospital environment.
+            owner (object): The call, which holds the claim on its patient.
+            clock (str): ISO time the call starts at.
+            fn (Callable): The call, run with `args`.
+            *args (Any): Arguments of `fn`.
+
+        Returns:
+            bool: What `fn` returns.
+        """
+        with environment.call_scope(owner, clock):
+            return fn(*args)
+
+
+    def _simulate_hospital(self,
+                           agent_simulation_data: dict,
+                           agent_results: dict,
+                           done_patients: dict,
+                           environment: HospitalEnvironment,
+                           save_path: str,
+                           verbose: bool = False,
+                           on_progress: Optional[Callable[[dict], None]] = None) -> None:
+        """
+        Simulate one hospital's patients and no-show rebooking calls until none is left. Each free staff takes the
+        next call (see `_next_call`); with one staff, calls run one after another in this thread, with more, in staff
+        threads, each claiming its patient and starting at the hospital time it is made. A follow-up joins the ready
+        pool once its first visit has finished, and when only pending follow-ups are left, the clock jumps ahead.
+
+        Args:
+            agent_simulation_data (dict): Shuffled static simulation data (see `_shuffle_data`).
+            agent_results (dict): Columnar results; mutated in place.
+            done_patients (dict): ``{task name: patient names}`` a resumed run already did.
+            environment (HospitalEnvironment): Hospital environment.
+            save_path (str): Path to the columnar result JSON (saved as the calls finish, see `_checkpoint`).
+            verbose (bool, optional): Whether to print detailed logs. Defaults to False.
+            on_progress (Optional[Callable[[dict], None]], optional): Called after each patient with ``{'done',
+                'total', 'visits', 'visit_type', 'simulated'}`` (see `run`). Defaults to None.
+        """
+        first_queue = [x for x in agent_simulation_data['agent_data'] if x[0]['visit_type'] == 'first_visit']
+        pending = dict(agent_simulation_data.get('_pending_followups', {}))
+        ready = list(agent_simulation_data.get('_ready_followups', []))
+        patient_data = {   # For the no-show rebooking calls
+            'first_visit': {gt['patient']: (gt, test_data) for gt, test_data in first_queue},
+            'follow_up_visit': {gt['patient']: (gt, test_data) for gt, test_data in [*pending.values(), *ready]},
+        }
+        processed_first_patients = set(done_patients.get('first_visit_scheduling', set()))
+        total = len(first_queue) + len(pending) + len(ready)
+        visits = {'first_visit': {'done': 0, 'total': len(first_queue)},
+                  'follow_up_visit': {'done': 0, 'total': len(pending) + len(ready)}}
+        index = 0
+
+        def run_call(staff: dict, call: dict) -> bool:
+            if call['kind'] == 'rebook':
+                self._rebook_no_show(staff, call['idx'], patient_data, agent_simulation_data, agent_results, environment, verbose)
+                return True
+            return self._simulate_patient(staff, call['gt'], call['test_data'], agent_simulation_data, agent_results,
+                                          done_patients, environment, verbose)
+
+        def finish(call: dict, simulated: bool) -> None:
+            nonlocal index
+            if call['kind'] == 'patient':
+                if call['visit_type'] == 'first_visit':
+                    processed_first_patients.add(call['patient'])
+                index += 1
+                visits[call['visit_type']]['done'] += 1
+                if on_progress is not None:
+                    on_progress({'done': index, 'total': total, 'visits': {k: dict(v) for k, v in visits.items()},
+                                 'visit_type': call['visit_type'], 'simulated': simulated})
+            self._checkpoint(save_path, agent_results, environment)
+
+        free, in_flight = list(range(self.num_staff)), {}     # Staff free to take a call; {future: (staff, call)}
+        pool = ThreadPoolExecutor(max_workers=self.num_staff, thread_name_prefix='staff',
+                                  initializer=Simulator._init_staff_thread, initargs=(getcontext().copy(),)) \
+            if self.num_staff > 1 else None
+        self._last_save = time.monotonic()
+        try:
+            while True:
+                Simulator._promote_eligible_followups(pending, ready, environment, processed_first_patients)
+
+                # A free staff takes the next call: here and now with one staff, in their thread with more
+                call = Simulator._next_call(environment, first_queue, ready, {c['patient'] for _, c in in_flight.values()}) \
+                    if free else None
+                if call is not None:
+                    staff = free.pop(0)
+                    if pool is None:
+                        finish(call, run_call(self.staff[staff], call))
+                        free.append(staff)
+                    else:
+                        owner = object()
+                        environment.claim(call['patient'], owner)
+                        future = pool.submit(Simulator._in_call, environment, owner, environment.current_time,
+                                             run_call, self.staff[staff], call)
+                        in_flight[future] = (staff, call)
+                    continue
+
+                # Every staff is busy or no call can be made until one finishes
+                if in_flight:
+                    done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        staff, call = in_flight.pop(future)
+                        free.append(staff)
+                        finish(call, future.result())
+                    continue
+
+                if pending and Simulator._advance_for_pending(pending, environment):
+                    continue
+                break
+        finally:
+            if pool is not None:
+                if in_flight:
+                    log(f'Waiting for the {len(in_flight)} call(s) in progress to finish..', level='warning')
+                pool.shutdown(wait=True)
 
 
     def run(self,
@@ -599,8 +909,10 @@ class Simulator:
             verbose: bool = False,
             on_patient: Optional[Callable[[dict], None]] = None) -> None:
         """
-        Run the agent-based hospital administrative simulation. On an error or an interruption (Ctrl+C, a stop), the
-        results so far are saved (so `resume` can continue) and the exception is re-raised.
+        Run the agent-based hospital administrative simulation, with `num_staff` staff taking patients' calls at once.
+        A hospital's results are saved while it is simulated (see `save_interval`) and at its end. On an error or an
+        interruption (Ctrl+C, a stop), the calls in progress finish, the results so far are saved (so `resume` can
+        continue) and the exception is re-raised.
 
         Args:
             simulation_data_path (str): Path to a JSON file or directory containing agent simulation input data.
@@ -612,7 +924,8 @@ class Simulator:
                 (`done` and `total` count this hospital's visits, a patient's follow-up included; `visits` splits
                 them by visit type, ``{visit type: {'done', 'total'}}``; `total` is the plan, a follow-up whose first
                 visit never happens is not simulated; `simulated` is False when no task ran for the patient, e.g. one
-                a resumed run already did). Defaults to None.
+                a resumed run already did). With several staff, `done` counts the patients whose call has finished.
+                Defaults to None.
         """
         # Initialize environment
         self._env_setup(self.random_seed, resume)
@@ -638,6 +951,8 @@ class Simulator:
                     self.simulation_start_day_before,
                     noshow=self.noshow,
                 )
+                if self.num_staff > 1:
+                    environment.enable_concurrency()
                 basename = os.path.splitext(os.path.basename(path))[0]
                 save_path = os.path.join(output_dir, f'{basename}_result.json')
                 log(f'{basename} simulation started..', color=True)
@@ -649,83 +964,11 @@ class Simulator:
                     environment.resume(agent_results, virtual_first_visits=virtual_first_visits)
 
                 # Data per patient
-                index = 0
-                first_queue = [x for x in agent_simulation_data['agent_data'] if x[0]['visit_type'] == 'first_visit']
-                pending = dict(agent_simulation_data.get('_pending_followups', {}))
-                ready = list(agent_simulation_data.get('_ready_followups', []))
-                patient_data = {   # For the no-show rebooking calls
-                    'first_visit': {gt['patient']: (gt, test_data) for gt, test_data in first_queue},
-                    'follow_up_visit': {gt['patient']: (gt, test_data) for gt, test_data in [*pending.values(), *ready]},
-                }
-                processed_first_patients = set(done_patients.get('first_visit_scheduling', set()))
-                total = len(first_queue) + len(pending) + len(ready)
-                visits = {'first_visit': {'done': 0, 'total': len(first_queue)},
-                          'follow_up_visit': {'done': 0, 'total': len(pending) + len(ready)}}
-
-                while True:
-                    Simulator._promote_eligible_followups(pending, ready, environment, processed_first_patients)
-
-                    # A patient who missed their booking calls to rebook before the next patient comes in
-                    rebooks = environment.pending_rebooks()
-                    if rebooks:
-                        self._rebook_no_show(rebooks[0], patient_data, agent_simulation_data, agent_results, environment, verbose)
-                        continue
-
-                    if not first_queue and not ready:
-                        if pending and Simulator._advance_for_pending(pending, environment):
-                            continue
-                        break
-
-                    n_first, n_ready = len(first_queue), len(ready)
-                    pick_followup = bool(ready) and (n_first == 0 or random.random() < n_ready / (n_first + n_ready))
-
-                    if pick_followup:
-                        gt, test_data = ready.pop(random.randrange(len(ready)))
-                    else:
-                        gt, test_data = first_queue.pop(0)
-                        processed_first_patients.add(gt['patient'])
-
-                    # Make a task queue
-                    task_queue = list()
-                    if test_data['visit_type'] == 'first_visit':
-                        if 'first_visit_intake' in self.task:
-                            task_queue.append(self.task['first_visit_intake'])
-                        if 'first_visit_scheduling' in self.task:
-                            task_queue.append(self.task['first_visit_scheduling'])
-                    elif test_data['visit_type'] == 'follow_up_visit':
-                        if 'follow_up_visit_scheduling' in self.task:
-                            task_queue.append(self.task['follow_up_visit_scheduling'])
-
-                    simulated, ran = False, set()
-                    for task in task_queue:
-                        if task.name in done_patients and gt['patient'] in done_patients[task.name]:
-                            continue
-
-                        # Seed a virtual past first-visit when running follow-up only
-                        if task.name == 'follow_up_visit_scheduling':
-                            if not Simulator._seed_virtual_first_visit(gt, agent_simulation_data, environment):
-                                continue
-
-                        # Simulation results (scheduling carries on the intake's conversation only when the intake ran
-                        # here, not before a resume)
-                        handover = {'intake_executed': 'first_visit_intake' in ran} if task.name == 'first_visit_scheduling' else {}
-                        result = task((gt, test_data), agent_simulation_data, agent_results, environment, verbose, **handover)
-                        simulated = True
-                        ran.add(task.name)
-
-                        # Append a single result
-                        agent_results.setdefault(task.name, init_result_dict())
-                        for k in result:
-                            agent_results[task.name][k] += result[k]
-                    
-                    # Index for debugging
-                    index += 1
-                    visits[test_data['visit_type']]['done'] += 1
-                    if on_patient is not None:
-                        on_patient({'hospital': basename, 'hospital_index': hospital_index,
-                                    'hospitals': len(agent_simulation_data_files), 'done': index, 'total': total,
-                                    'visits': {k: dict(v) for k, v in visits.items()},
-                                    'visit_type': test_data['visit_type'], 'simulated': simulated})
+                hospital = {'hospital': basename, 'hospital_index': hospital_index, 'hospitals': len(agent_simulation_data_files)}
+                self._simulate_hospital(
+                    agent_simulation_data, agent_results, done_patients, environment, save_path, verbose,
+                    on_progress=(lambda progress: on_patient({**hospital, **progress})) if on_patient is not None else None,
+                )
 
                 # Logging the results
                 Simulator._record_virtual_first_visits(agent_results, environment)

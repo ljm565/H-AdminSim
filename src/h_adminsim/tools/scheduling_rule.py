@@ -477,12 +477,14 @@ class SchedulingRule:
             for fhir_appointment in fhir_appointments:
                 self.environment.delete_fhir({'Appointment': fhir_appointment})
 
-        # The released consultation no longer counts as the doctor's booking
-        if consultation:
-            missed_schedule['no_show']['released_consultation'] = consultation
-            missed_schedule['date'], missed_schedule['schedule'] = None, None
-            self.environment.booking_num[missed_schedule['attending_physician']] -= 1
-        missed_schedule['no_show']['released_at'] = now
+        # The released consultation no longer counts as the doctor's booking (under the state lock: saved results hold
+        # the booking, see `Simulator._checkpoint`)
+        with self.environment.state_lock:
+            if consultation:
+                missed_schedule['no_show']['released_consultation'] = consultation
+                missed_schedule['date'], missed_schedule['schedule'] = None, None
+                self.environment.booking_num[missed_schedule['attending_physician']] -= 1
+            missed_schedule['no_show']['released_at'] = now
         log(f'{colorstr("[NO-SHOW RELEASED]")}: {missed_schedule["patient"]}: {len(released_tests)} test(s)'
             f'{" and the consultation" if consultation else ""} freed.')
 

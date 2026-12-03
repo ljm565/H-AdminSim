@@ -79,16 +79,23 @@ def json_save(path: str, data: dict) -> None:
 
 
 
-def json_save_fast(path: str, data: dict) -> None:
+def json_save_fast(path: str, data: dict, atomic: bool = False) -> None:
     """
     Save data as an indented JSON file using ``orjson`` (faster; infinities become null).
 
     Args:
         path (str): Path to the json file.
         data (dict): Data to save.
+        atomic (bool, optional): Write the file next to the target (``<path>.tmp``) and then move it over the target,
+                                 so that a reader or a crash never sees it half-written: for a file rewritten while
+                                 others may read it, such as results saved during a run. Defaults to False.
     """
-    with open(path, 'wb') as f:
-        f.write(orjson.dumps(data, option=orjson.OPT_INDENT_2))
+    content = orjson.dumps(data, option=orjson.OPT_INDENT_2)
+    write_path = f'{path}.tmp' if atomic else path
+    with open(write_path, 'wb') as f:
+        f.write(content)
+    if atomic:
+        os.replace(write_path, path)
 
 
 

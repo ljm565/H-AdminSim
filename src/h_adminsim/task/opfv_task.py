@@ -575,6 +575,20 @@ class OutpatientFirstScheduling(OutpatientTask):
         )
 
 
+    @staticmethod
+    def _event_candidate(schedule: dict) -> bool:
+        """
+        Whether a patient may call to cancel or move a booking: a first visit still ahead.
+
+        Args:
+            schedule (dict): A booking in `patient_schedules`.
+
+        Returns:
+            bool: True for a scheduled first visit.
+        """
+        return schedule['visit_type'] == 'first_visit' and schedule['status'] == SCHEDULE_STATUS['scheduled']
+
+
     def cancellation_request(self, 
                         doctor_information: dict, 
                         environment: "HospitalEnvironment", 
@@ -594,9 +608,10 @@ class OutpatientFirstScheduling(OutpatientTask):
         Returns:
             tuple[dict, Optional[dict]]: Updated doctor information and the result dictionary (None if nothing to cancel).
         """
-        if idx is None:
-            candidate_idx = [i for i, schedule in enumerate(environment.patient_schedules)
-                             if schedule['visit_type'] == 'first_visit' and schedule['status'] == SCHEDULE_STATUS['scheduled']]
+        picked = idx is None
+        if picked:
+            candidate_idx = environment.unclaimed([i for i, schedule in enumerate(environment.patient_schedules)
+                                                   if OutpatientFirstScheduling._event_candidate(schedule)])
             idx = random.choice(candidate_idx) if len(candidate_idx) else -1
 
         if idx >= 0:
@@ -604,47 +619,51 @@ class OutpatientFirstScheduling(OutpatientTask):
             cancelled_schedule = environment.patient_schedules[idx]
             patient = cancelled_schedule['patient']
             doctor, date, time = cancelled_schedule['attending_physician'], cancelled_schedule['date'], cancelled_schedule['schedule']
+            with environment.engage(patient, environment.booking_resources(cancelled_schedule)) as held:
+                # Another call took the patient on, or changed the booking, since it was picked
+                if not held or (picked and not OutpatientFirstScheduling._event_candidate(cancelled_schedule)):
+                    return doctor_information, None
             
-            # Initialize simulation environment for cancellation
-            sim_environment = self._init_simulation(
-                system_prompt_path=self.cancel_patient_system_prompt_path,
-                environment=environment,
-                additional_patient_conditions={
-                    'patient_name': patient,
-                    'doctor_name': doctor,
-                    'date': date,
-                    'start_time': hour_to_hhmmss(time[0])
-                }
-            )
-
-            # Schedule cancellation simulation
-            doctor_information, result_dict = run_with_retry(
-                sim_environment.canceling_simulate,
-                gt_idx=idx,
-                doctor_information=doctor_information,
-                patient_schedules=environment.patient_schedules,
-                verbose=verbose,
-                max_inferences=self.max_inferences,
-                patient_kwargs=self.patient_reasoning_kwargs,
-                staff_kwargs=self.staff_reasoning_kwargs,
-                max_retries=self.max_retries,
-            )
-
-            # Successfully cancelled
-            if result_dict['status'][0] is not False:   # No GT and correct case
-                # Update waiting list due to cancellation
-                doctor_information, rs_result_dict = self.automatic_waiting_list_update(
-                    sim_environment=sim_environment,
+                # Initialize simulation environment for cancellation
+                sim_environment = self._init_simulation(
+                    system_prompt_path=self.cancel_patient_system_prompt_path,
                     environment=environment,
-                    doctor_information=doctor_information,
+                    additional_patient_conditions={
+                        'patient_name': patient,
+                        'doctor_name': doctor,
+                        'date': date,
+                        'start_time': hour_to_hhmmss(time[0])
+                    }
                 )
 
-                # Update result dictionary
-                for key in result_dict.keys():
-                    if len(rs_result_dict[key]):
-                        result_dict[key].append(tuple(rs_result_dict[key]))
+                # Schedule cancellation simulation
+                doctor_information, result_dict = run_with_retry(
+                    sim_environment.canceling_simulate,
+                    gt_idx=idx,
+                    doctor_information=doctor_information,
+                    patient_schedules=environment.patient_schedules,
+                    verbose=verbose,
+                    max_inferences=self.max_inferences,
+                    patient_kwargs=self.patient_reasoning_kwargs,
+                    staff_kwargs=self.staff_reasoning_kwargs,
+                    max_retries=self.max_retries,
+                )
+
+                # Successfully cancelled
+                if result_dict['status'][0] is not False:   # No GT and correct case
+                    # Update waiting list due to cancellation
+                    doctor_information, rs_result_dict = self.automatic_waiting_list_update(
+                        sim_environment=sim_environment,
+                        environment=environment,
+                        doctor_information=doctor_information,
+                    )
+
+                    # Update result dictionary
+                    for key in result_dict.keys():
+                        if len(rs_result_dict[key]):
+                            result_dict[key].append(tuple(rs_result_dict[key]))
             
-            return doctor_information, result_dict
+                return doctor_information, result_dict
 
         return doctor_information, None
                 
@@ -670,48 +689,53 @@ class OutpatientFirstScheduling(OutpatientTask):
                                          made).
         """
         result_dict = init_result_dict()
-        if idx is None:
-            candidate_idx = [i for i, schedule in enumerate(environment.patient_schedules)
-                             if schedule['visit_type'] == 'first_visit' and schedule['status'] == SCHEDULE_STATUS['scheduled']]
+        picked = idx is None
+        if picked:
+            candidate_idx = environment.unclaimed([i for i, schedule in enumerate(environment.patient_schedules)
+                                                   if OutpatientFirstScheduling._event_candidate(schedule)])
             idx = random.choice(candidate_idx) if len(candidate_idx) else -1
         
         if idx >= 0:
             requested_schedule = environment.patient_schedules[idx]
-            if all(requested_schedule != s[1] for s in environment.waiting_list):
-                # Ground-truth rescheduling requested schedule
-                patient = requested_schedule['patient']
-                doctor, date, time = requested_schedule['attending_physician'], requested_schedule['date'], requested_schedule['schedule']
+            with environment.engage(requested_schedule['patient'], environment.booking_resources(requested_schedule)) as held:
+                # Another call took the patient on, or changed the booking, since it was picked
+                if not held or (picked and not OutpatientFirstScheduling._event_candidate(requested_schedule)):
+                    return doctor_information, None
+                if all(requested_schedule != s[1] for s in environment.waiting_list):
+                    # Ground-truth rescheduling requested schedule
+                    patient = requested_schedule['patient']
+                    doctor, date, time = requested_schedule['attending_physician'], requested_schedule['date'], requested_schedule['schedule']
 
-                # Initialize simulation environment for rescheduling request
-                sim_environment = self._init_simulation(
-                    system_prompt_path=self.reschedule_patient_system_prompt_path,
-                    environment=environment,
-                    additional_patient_conditions={
-                        'patient_name': patient,
-                        'doctor_name': doctor,
-                        'date': date,
-                        'start_time': hour_to_hhmmss(time[0])
-                    }
-                )
+                    # Initialize simulation environment for rescheduling request
+                    sim_environment = self._init_simulation(
+                        system_prompt_path=self.reschedule_patient_system_prompt_path,
+                        environment=environment,
+                        additional_patient_conditions={
+                            'patient_name': patient,
+                            'doctor_name': doctor,
+                            'date': date,
+                            'start_time': hour_to_hhmmss(time[0])
+                        }
+                    )
 
-                # Rescheduling request simulation
-                doctor_information, result_dict = run_with_retry(
-                    sim_environment.rescheduling_simulate,
-                    gt_idx=idx,
-                    doctor_information=doctor_information,
-                    patient_schedules=environment.patient_schedules,
-                    verbose=verbose,
-                    max_inferences=self.max_inferences,
-                    patient_kwargs=self.patient_reasoning_kwargs,
-                    staff_kwargs=self.staff_reasoning_kwargs,
-                    max_retries=self.max_retries,
-                )
+                    # Rescheduling request simulation
+                    doctor_information, result_dict = run_with_retry(
+                        sim_environment.rescheduling_simulate,
+                        gt_idx=idx,
+                        doctor_information=doctor_information,
+                        patient_schedules=environment.patient_schedules,
+                        verbose=verbose,
+                        max_inferences=self.max_inferences,
+                        patient_kwargs=self.patient_reasoning_kwargs,
+                        staff_kwargs=self.staff_reasoning_kwargs,
+                        max_retries=self.max_retries,
+                    )
 
-                if result_dict['status'][0] is not False:   # No GT and correct case
-                    if 'patient' in result_dict['pred'][0]:
-                        self._book_schedule(True, result_dict['pred'][0], doctor_information, environment)
+                    if result_dict['status'][0] is not False:   # No GT and correct case
+                        if 'patient' in result_dict['pred'][0]:
+                            self._book_schedule(True, result_dict['pred'][0], doctor_information, environment)
 
-                return doctor_information, result_dict
+                    return doctor_information, result_dict
 
             return doctor_information, None
 
@@ -767,55 +791,57 @@ class OutpatientFirstScheduling(OutpatientTask):
         # The patient calls afresh (no intake); the staff already knows who they are and their department
         preference_desc = OPFV_PREFERENCE_PHRASE_PATIENT[preference] if preference != 'date' \
                     else OPFV_PREFERENCE_PHRASE_PATIENT[preference].format(date=valid_from)
-        sim_environment = self._init_simulation(
-            system_prompt_path=self.noshow_rebook_patient_system_prompt_path,
-            environment=environment,
-            additional_patient_conditions={
-                'preference': preference,
-                'preference_desc': preference_desc,
-                'preferred_doctor': preferred_doctor,
-                'date': missed['date'],
-                'start_time': hour_to_hhmmss(missed['schedule'][0]),
-                'occupation': gt_data[0]['occupation'],
-                'distance': gt_data[0]['distance'],
-            },
-            patient_name=missed['patient'],
-        )
-        doctor_information, result_dict, token_usage = run_with_retry(
-            sim_environment.scheduling_simulate,
-            gt_data=gt_data,
-            staff_known_data={'patient': missed['patient'], 'department': missed['department'], 'patient_intention': None},
-            doctor_information=doctor_information,
-            verbose=verbose,
-            max_inferences=self.max_inferences,
-            intake_executed=False,
-            patient_kwargs=self.patient_reasoning_kwargs,
-            staff_kwargs=self.staff_reasoning_kwargs,
-            max_retries=self.max_retries,
-        )
-        self.save_token_data(
-            token_usage['patient_token'],
-            token_usage['admin_staff_token'],
-        )
+        # Concurrent staff: the department's doctors are held from the dialogue to the booking
+        with environment.reserve(environment.department_resources(missed['department'])):
+            sim_environment = self._init_simulation(
+                system_prompt_path=self.noshow_rebook_patient_system_prompt_path,
+                environment=environment,
+                additional_patient_conditions={
+                    'preference': preference,
+                    'preference_desc': preference_desc,
+                    'preferred_doctor': preferred_doctor,
+                    'date': missed['date'],
+                    'start_time': hour_to_hhmmss(missed['schedule'][0]),
+                    'occupation': gt_data[0]['occupation'],
+                    'distance': gt_data[0]['distance'],
+                },
+                patient_name=missed['patient'],
+            )
+            doctor_information, result_dict, token_usage = run_with_retry(
+                sim_environment.scheduling_simulate,
+                gt_data=gt_data,
+                staff_known_data={'patient': missed['patient'], 'department': missed['department'], 'patient_intention': None},
+                doctor_information=doctor_information,
+                verbose=verbose,
+                max_inferences=self.max_inferences,
+                intake_executed=False,
+                patient_kwargs=self.patient_reasoning_kwargs,
+                staff_kwargs=self.staff_reasoning_kwargs,
+                max_retries=self.max_retries,
+            )
+            self.save_token_data(
+                token_usage['patient_token'],
+                token_usage['admin_staff_token'],
+            )
 
-        prediction, status, status_code = \
-            result_dict['pred'][0], result_dict['status'][0], result_dict['status_code'][0]
-        if status:
-            prediction['rebook_of'] = rebook
-        log(f'{colorstr("[NO-SHOW REBOOK]")}: {missed["patient"]} -> {status_code}')
-        if verbose:
-            log(f'Pred  : {prediction}')
-            log(f'Status: {status_code}')
-            log(f'Final Status: {status_code}\n\n\n')
+            prediction, status, status_code = \
+                result_dict['pred'][0], result_dict['status'][0], result_dict['status_code'][0]
+            if status:
+                prediction['rebook_of'] = rebook
+            log(f'{colorstr("[NO-SHOW REBOOK]")}: {missed["patient"]} -> {status_code}')
+            if verbose:
+                log(f'Pred  : {prediction}')
+                log(f'Status: {status_code}')
+                log(f'Final Status: {status_code}\n\n\n')
 
-        # The patient already exists on the FHIR server, so only the new appointment is created
-        self._book_schedule(
-            status=status,
-            prediction=prediction,
-            doctor_information=doctor_information,
-            environment=environment,
-        )
-        agent_test_data['doctor'] = doctor_information
+            # The patient already exists on the FHIR server, so only the new appointment is created
+            self._book_schedule(
+                status=status,
+                prediction=prediction,
+                doctor_information=doctor_information,
+                environment=environment,
+            )
+            agent_test_data['doctor'] = doctor_information
 
         for key in result_dict.keys():
             results[key] += result_dict[key]
@@ -978,54 +1004,56 @@ class OutpatientFirstScheduling(OutpatientTask):
         preference = gt_data[0].get('preference')
         preference_desc = OPFV_PREFERENCE_PHRASE_PATIENT[preference] if preference != 'date' \
                     else OPFV_PREFERENCE_PHRASE_PATIENT[preference].format(date=gt_data[0].get('valid_from'))
-        sim_environment = self._init_simulation(
-            system_prompt_path=self.schedule_patient_system_prompt_path,
-            environment=environment,
-            additional_patient_conditions={
-                'preference': preference,
-                'preference_desc': preference_desc,
-                'preferred_doctor': gt_data[0]['preferred_doctor'],
-                'occupation': gt_data[0]['occupation'],
-                'distance': gt_data[0]['distance'],
-            },
-            patient_name=gt.get('patient'),
-        )
+        # Concurrent staff: the department's doctors are held from the dialogue to the booking (see `HospitalEnvironment.reserve`)
+        with environment.reserve(environment.department_resources(department)):
+            sim_environment = self._init_simulation(
+                system_prompt_path=self.schedule_patient_system_prompt_path,
+                environment=environment,
+                additional_patient_conditions={
+                    'preference': preference,
+                    'preference_desc': preference_desc,
+                    'preferred_doctor': gt_data[0]['preferred_doctor'],
+                    'occupation': gt_data[0]['occupation'],
+                    'distance': gt_data[0]['distance'],
+                },
+                patient_name=gt.get('patient'),
+            )
     
-        # Simulate the main scheduling task
-        doctor_information, result_dict, token_usage = run_with_retry(
-            sim_environment.scheduling_simulate,
-            gt_data=gt_data,
-            staff_known_data=staff_known_data,
-            doctor_information=doctor_information,
-            verbose=verbose,
-            max_inferences=self.max_inferences,
-            intake_executed=intake_executed,
-            patient_kwargs=self.patient_reasoning_kwargs,
-            staff_kwargs=self.staff_reasoning_kwargs,
-            max_retries=self.max_retries,
-        )
-        self.save_token_data(
-            token_usage['patient_token'], 
-            token_usage['admin_staff_token'], 
-        )
+            # Simulate the main scheduling task
+            doctor_information, result_dict, token_usage = run_with_retry(
+                sim_environment.scheduling_simulate,
+                gt_data=gt_data,
+                staff_known_data=staff_known_data,
+                doctor_information=doctor_information,
+                verbose=verbose,
+                max_inferences=self.max_inferences,
+                intake_executed=intake_executed,
+                patient_kwargs=self.patient_reasoning_kwargs,
+                staff_kwargs=self.staff_reasoning_kwargs,
+                max_retries=self.max_retries,
+            )
+            self.save_token_data(
+                token_usage['patient_token'], 
+                token_usage['admin_staff_token'], 
+            )
 
-        prediction, status, status_code = \
-            result_dict['pred'][0], result_dict['status'][0], result_dict['status_code'][0]
+            prediction, status, status_code = \
+                result_dict['pred'][0], result_dict['status'][0], result_dict['status_code'][0]
         
-        if verbose:
-            log(f'Pred  : {prediction}')
-            log(f'Status: {status_code}')
-            log(f'Final Status: {status_code}\n\n\n')
+            if verbose:
+                log(f'Pred  : {prediction}')
+                log(f'Status: {status_code}')
+                log(f'Final Status: {status_code}\n\n\n')
 
-        # Update the simulation environment and the doctor information in the agent test data
-        self._book_schedule(
-            status=status,
-            prediction=prediction,
-            doctor_information=doctor_information,
-            environment=environment,
-            patient_information=patient_info,
-        )
-        agent_test_data['doctor'] = doctor_information
+            # Update the simulation environment and the doctor information in the agent test data
+            self._book_schedule(
+                status=status,
+                prediction=prediction,
+                doctor_information=doctor_information,
+                environment=environment,
+                patient_information=patient_info,
+            )
+            agent_test_data['doctor'] = doctor_information
 
         # Append results
         for key in result_dict.keys():
