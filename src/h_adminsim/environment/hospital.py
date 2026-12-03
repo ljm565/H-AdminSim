@@ -148,7 +148,8 @@ class HospitalEnvironment:
         """
         self.concurrent = True
         self._resource_cond = threading.Condition(threading.Lock())
-        self._resource_owner = {}
+        self._resource_owner = {}       # {resource: (thread, holds)}
+        self._resource_waiters = []     # Waiting `reserve` calls, oldest first: (thread, resources)
 
 
     def department_resources(self, department: str) -> list[tuple[str, str]]:
@@ -198,7 +199,9 @@ class HospitalEnvironment:
         """
         Hold doctors and devices for a block, so that no other call books them meanwhile (concurrent mode only; a no-op
         yielding True otherwise). All of them are taken at once or none; a call may hold the same resources again
-        inside the block, and may wait for more only while it holds none.
+        inside the block, and may wait for more only while it holds none. Waiting calls are served in turn: a call
+        does not take a free resource that an earlier waiting call wants, so one that needs many resources is not
+        passed over again and again by later calls that each need a few of them.
 
         Args:
             resources (Iterable[tuple[str, str]]): ``(kind, name)`` keys (see `department_resources`, `follow_up_resources`).
@@ -215,14 +218,22 @@ class HospitalEnvironment:
             return
 
         keys, me = sorted(set(resources)), threading.get_ident()
-        busy = lambda: any(self._resource_owner.get(k, (me, 0))[0] != me for k in keys)
         with self._resource_cond:
             mine = {k for k, (owner, _) in self._resource_owner.items() if owner == me}
             if blocking and mine and not set(keys) <= mine:
                 raise RuntimeError(colorstr("red", f"A call holding {sorted(mine)} must not wait for {keys}; try them without blocking."))
-            while blocking and busy():
-                self._resource_cond.wait()
-            held = not busy()
+            if blocking:
+                turn = (me, set(keys))
+                self._resource_waiters.append(turn)
+                try:
+                    while self._resources_taken(keys, me, turn):
+                        self._resource_cond.wait()
+                finally:
+                    self._resource_waiters.remove(turn)
+                    self._resource_cond.notify_all()    # The calls behind it see the queue change
+                held = True
+            else:
+                held = not self._resources_taken(keys, me)
             if held:
                 for k in keys:
                     self._resource_owner[k] = (me, self._resource_owner.get(k, (me, 0))[1] + 1)
@@ -241,6 +252,31 @@ class HospitalEnvironment:
                     else:
                         del self._resource_owner[k]
                 self._resource_cond.notify_all()
+
+
+    def _resources_taken(self, keys: list[tuple[str, str]], me: int, turn: Optional[tuple] = None) -> bool:
+        """
+        Whether a call may not take resources now: another call holds one of them, or a call waiting before it wants
+        one of those it does not hold yet. Call it under `_resource_cond`.
+
+        Args:
+            keys (list[tuple[str, str]]): Resource keys.
+            me (int): The calling thread.
+            turn (Optional[tuple], optional): The call's place among the waiting calls; None for a call not waiting
+                                              (every waiting call comes before it). Defaults to None.
+
+        Returns:
+            bool: True if the call must wait (or, without waiting, give up).
+        """
+        if any(self._resource_owner.get(k, (me, 0))[0] != me for k in keys):
+            return True
+        free = {k for k in keys if k not in self._resource_owner}
+        for waiter in self._resource_waiters:
+            if waiter is turn:
+                break
+            if waiter[1] & free:
+                return True
+        return False
 
 
     def claim(self, patient: str, owner: Any = None) -> bool:
