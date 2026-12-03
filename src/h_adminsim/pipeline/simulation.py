@@ -15,7 +15,7 @@ from h_adminsim.task.fhir_manager import FHIRManager
 from h_adminsim.tools.data_converter import DataConverter
 from h_adminsim.environment.hospital import HospitalEnvironment
 from h_adminsim.registry.variables import SCHEDULE_STATUS, NOSHOW_REBOOK_STATUS
-from h_adminsim.utils import colorstr, log
+from h_adminsim.utils import colorstr, log, staff_log_files, staff_scope
 from h_adminsim.utils.filesys_utils import json_load, json_save_fast, get_files
 from h_adminsim.utils.common_utils import (
     get_iso_time,
@@ -43,7 +43,8 @@ class Simulator:
                  random_seed: int = 9999,
                  max_patients: Optional[int] = None,
                  num_staff: int = 1,
-                 save_interval: float = 10.0):
+                 save_interval: float = 10.0,
+                 staff_log_dir: Optional[str] = None):
         """
         Set up the simulator.
 
@@ -71,6 +72,12 @@ class Simulator:
             save_interval (float, optional): Seconds between saves of a hospital's result file while it is simulated
                                              (0: after every patient); it is saved at the end and on an error or an
                                              interruption too. Defaults to 10.0.
+            staff_log_dir (Optional[str], optional): Folder for each staff's own log file,
+                                                     ``<hospital>_staff_<i>.out`` (appended), with `num_staff` above
+                                                     1; the main output then keeps the calls each staff takes and
+                                                     finishes, the results, and the staff's warnings and errors, tagged
+                                                     ``[staff i]``. None logs the staff to the main output, tagged.
+                                                     Defaults to None.
 
         Raises:
             ValueError: If `max_patients` or `num_staff` is below 1, or if `num_staff` is above 1 with FHIR
@@ -96,6 +103,7 @@ class Simulator:
         self.task = self.staff[0]
         self.num_staff = num_staff
         self.save_interval = save_interval
+        self.staff_log_dir = staff_log_dir
         self.random_seed = random_seed
         self.max_patients = max_patients
         self._results_lock = threading.Lock()
@@ -784,13 +792,36 @@ class Simulator:
 
 
     @staticmethod
-    def _in_call(environment: HospitalEnvironment, owner: object, clock: str, fn: Callable, *args) -> bool:
+    def _call_label(call: dict) -> str:
         """
-        Run a call in a staff thread (see `HospitalEnvironment.call_scope`).
+        What a call is, for the logs.
+
+        Args:
+            call (dict): A call (see `_next_call`).
+
+        Returns:
+            str: ``<patient> (<visit type>)``, or ``<patient> (<visit type> no-show rebooking)``.
+        """
+        rebook = ' no-show rebooking' if call['kind'] == 'rebook' else ''
+        return f"{call['patient']} ({call['visit_type']}{rebook})"
+
+
+    @staticmethod
+    def _in_call(environment: HospitalEnvironment,
+                 staff: int,
+                 call: dict,
+                 owner: object,
+                 clock: str,
+                 fn: Callable,
+                 *args) -> bool:
+        """
+        Run a call in a staff thread, logged as the staff (see `staff_scope`, `HospitalEnvironment.call_scope`).
 
         Args:
             environment (HospitalEnvironment): Hospital environment.
-            owner (object): The call, which holds the claim on its patient.
+            staff (int): The staff taking the call.
+            call (dict): The call (see `_next_call`).
+            owner (object): The call's token, which holds the claim on its patient.
             clock (str): ISO time the call starts at.
             fn (Callable): The call, run with `args`.
             *args (Any): Arguments of `fn`.
@@ -798,7 +829,8 @@ class Simulator:
         Returns:
             bool: What `fn` returns.
         """
-        with environment.call_scope(owner, clock):
+        with staff_scope(staff), environment.call_scope(owner, clock):
+            log(f'[CALL] {Simulator._call_label(call)} at {clock}', color=True)
             return fn(*args)
 
 
@@ -878,9 +910,10 @@ class Simulator:
                     else:
                         owner = object()
                         environment.claim(call['patient'], owner)
-                        future = pool.submit(Simulator._in_call, environment, owner, environment.current_time,
+                        future = pool.submit(Simulator._in_call, environment, staff, call, owner, environment.current_time,
                                              run_call, self.staff[staff], call)
                         in_flight[future] = (staff, call)
+                        log(f'[staff {staff}] {Simulator._call_label(call)} started')
                     continue
 
                 # Every staff is busy or no call can be made until one finishes
@@ -890,6 +923,8 @@ class Simulator:
                         staff, call = in_flight.pop(future)
                         free.append(staff)
                         finish(call, future.result())
+                        count = f' ({index}/{total})' if call['kind'] == 'patient' else ''
+                        log(f'[staff {staff}] {Simulator._call_label(call)} finished{count}')
                     continue
 
                 if pending and Simulator._advance_for_pending(pending, environment):
@@ -963,12 +998,17 @@ class Simulator:
                         Simulator._resume_results(agent_simulation_data, save_path)
                     environment.resume(agent_results, virtual_first_visits=virtual_first_visits)
 
-                # Data per patient
+                # Data per patient (each staff logging to their own file, when they have a folder)
                 hospital = {'hospital': basename, 'hospital_index': hospital_index, 'hospitals': len(agent_simulation_data_files)}
-                self._simulate_hospital(
-                    agent_simulation_data, agent_results, done_patients, environment, save_path, verbose,
-                    on_progress=(lambda progress: on_patient({**hospital, **progress})) if on_patient is not None else None,
-                )
+                staff_logs = [os.path.join(self.staff_log_dir, f'{basename}_staff_{i}.out') for i in range(self.num_staff)] \
+                    if self.num_staff > 1 and self.staff_log_dir is not None else []
+                if staff_logs:
+                    log(f'Each staff logs to {os.path.join(self.staff_log_dir, f"{basename}_staff_<i>.out")}')
+                with staff_log_files(staff_logs):
+                    self._simulate_hospital(
+                        agent_simulation_data, agent_results, done_patients, environment, save_path, verbose,
+                        on_progress=(lambda progress: on_patient({**hospital, **progress})) if on_patient is not None else None,
+                    )
 
                 # Logging the results
                 Simulator._record_virtual_first_visits(agent_results, environment)

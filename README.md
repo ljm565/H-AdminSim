@@ -795,6 +795,7 @@ simulator = Simulator(
     task=build_tasks,
     num_staff=4,          # Staff talking with patients at once (default 1: one patient after another)
     save_interval=10.0,   # Seconds between updates of the result file while the patients are simulated
+    staff_log_dir='logs', # Each staff logs to logs/<hospital>_staff_<i>.out (None: all in the main output, tagged)
 )
 ##############################################################
 ```
@@ -804,8 +805,9 @@ simulator = Simulator(
 - **Locks on what a booking may touch.** From the dialogue until the booking is made, a first-visit booking holds every doctor of the patient's department, and a follow-up booking holds the attending doctor and the devices of the required tests. Another staff who needs one of them waits; intake and bookings in other departments go on at the same time. The same holds for cancellations, rescheduling, waiting-list updates and no-show rebooking calls, and a patient is handled by one staff at a time.
 - **Time.** Each call works at the hospital time it started at, so its proposals are graded against the calendar as that staff sees it; its bookings move the hospital clock on. A follow-up is still called only after the patient's first visit has finished.
 - **Results.** The result file is rewritten (atomically: never half-written) as calls finish, at most every `save_interval` seconds, and at the end, on an error or on an interruption (which first waits for the calls in progress). Rows follow the order in which the calls finished. `resume=True` works as before.
+- **Logs.** With `staff_log_dir`, each staff's calls (dialogues included) are logged to `<staff_log_dir>/<hospital>_staff_<i>.out`, and the main output keeps which staff took which call and when it finished, the results, and the staff's warnings and errors, tagged `[staff i]`. Without it, everything goes to the main output, each staff's lines tagged `[staff i]`.
 - **Limits.** Not supported with FHIR integration. A concurrent run is not reproducible from its seed (the order of calls depends on the LLMs' response times); `num_staff=1` runs exactly as before. All staff share the policies, so a custom policy must not keep per-call state on itself.
-- **CLI.** `python src/run/agent_simulate.py ... --num_staff 4` (one hospital file per worker with `--num_workers`, several staff within each).
+- **CLI.** `python src/run/agent_simulate.py ... --num_staff 4` (one hospital file per worker with `--num_workers`, several staff within each). Staff logs go to `--logging_dir` (default `<output_dir>/logs`).
 </details>
 
 &nbsp;

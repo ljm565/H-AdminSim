@@ -52,7 +52,8 @@ def prepare_run(config: Config, task_types: list[str], output_dir: str) -> None:
 def build_simulator(config: Config,
                     task_types: list[str],
                     max_patients: Optional[int] = None,
-                    num_staff: int = 1) -> Simulator:
+                    num_staff: int = 1,
+                    staff_log_dir: Optional[str] = None) -> Simulator:
     """
     The simulator of a simulation config: the requested tasks of each staff, with their own multi-agent system, and
     the scheduling policies they share.
@@ -63,6 +64,7 @@ def build_simulator(config: Config,
                                 ``follow_up_visit_scheduling``.
         max_patients (Optional[int], optional): Patients simulated per hospital (see `Simulator`). Defaults to None.
         num_staff (int, optional): Staff simulating a hospital's patients at once (see `Simulator`). Defaults to 1.
+        staff_log_dir (Optional[str], optional): Folder for each staff's own log file (see `Simulator`). Defaults to None.
 
     Returns:
         Simulator: The simulator; run it on ``config.agent_test_data``.
@@ -81,6 +83,7 @@ def build_simulator(config: Config,
         random_seed=config.seed,
         max_patients=max_patients,
         num_staff=num_staff,
+        staff_log_dir=staff_log_dir,
     )
 
 
