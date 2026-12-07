@@ -272,7 +272,7 @@ def capacity_table(agent_data: dict, start_hour: Optional[float] = None, end_hou
 def _args_agent_data(path: str) -> Optional[Union[str, list[str]]]:
     """
     The agent data a run simulated: its own copy (``<run>/agent_data``), else what its ``args.yaml`` names
-    (``agent_data``, or ``agent_test_data`` in runs made before), if every path of it exists.
+    (``agent_data`` entries' paths, or ``agent_test_data`` in runs made before), if every path of it exists.
 
     Args:
         path (str): The run's results directory.
@@ -291,8 +291,9 @@ def _args_agent_data(path: str) -> Optional[Union[str, list[str]]]:
     except (OSError, yaml.YAMLError):
         return None
     value = args.get('agent_data', args.get('agent_test_data'))
-    paths = [value] if isinstance(value, str) else value if isinstance(value, list) else []
-    return value if paths and all(isinstance(p, str) and os.path.exists(p) for p in paths) else None
+    entries = [value] if isinstance(value, (str, dict)) else value if isinstance(value, list) else []
+    paths = [entry.get('path') if isinstance(entry, dict) else entry for entry in entries]
+    return paths if paths and all(isinstance(p, str) and os.path.exists(p) for p in paths) else None
 
 
 

@@ -859,7 +859,7 @@ simulator = Simulator(
 - **Results.** The result file is rewritten (atomically: never half-written) as calls finish, at most every `save_interval` seconds, and at the end, on an error or on an interruption (which first waits for the calls in progress). Rows follow the order in which the calls finished. `resume=True` works as before.
 - **Logs.** With `staff_log_dir`, each staff's calls (dialogues included) are logged to `<staff_log_dir>/<hospital>_staff_<i>.out`, and the main output keeps which staff took which call and when it finished, the results, and the staff's warnings and errors, tagged `[staff i]`. Without it, everything goes to the main output, each staff's lines tagged `[staff i]`.
 - **Limits.** Not supported with FHIR integration. A concurrent run is not reproducible from its seed (the order of calls depends on the LLMs' response times); `num_staff=1` runs exactly as before. All staff share the policies, so a custom policy must not keep per-call state on itself.
-- **CLI.** `python src/run/agent_simulate.py ... --num_staff 4` (one hospital file per worker with `--num_workers`, several staff within each). Staff logs go to `--logging_dir` (default `<output_dir>/logs`).
+- **CLI.** Each `agent_data` entry of the simulation config gives its `num_staff` (a folder's hospitals share it). Each hospital file runs in its own worker process (as many as the files, up to the CPUs), with its staff. Worker and staff logs go to `--logging_dir` (default `<output_dir>/logs`).
 </details>
 <details>
 <summary>Clock, load warnings and deferred bookings</summary>
@@ -872,11 +872,14 @@ simulator = Simulator(
 <summary>Simulation config (CLI, <code>config/agent_simulate.yaml</code>)</summary>
 
 ```yaml
-# Agent data to simulate, one hospital per file: files, or folders (all their `*_agent.json`, e.g. a dataset's `data/`).
-# The run keeps a copy (`<output_dir>/agent_data`, the given list in `agent_data_original`), which a resume and the evaluations read
+# Agent data to simulate, one hospital per file. `path`: a file, or a folder (all its `*_agent.json`, e.g. a dataset's
+# `data/`, sharing the entry's staff); `num_staff`: staff talking with patients at once. The run keeps a copy
+# (`<output_dir>/agent_data`, the given list in `agent_data_original`), which a resume and the evaluations read
 agent_data:
-  - synthetic_data/hospital_small/data/hospital_0/agent_data/hospital_0_cohort_n300_s9999_agent.json
-  - synthetic_data/hospital_small/data/hospital_1/agent_data/hospital_1_cohort_n300_s9999_agent.json
+  - path: synthetic_data/hospital_small/data/hospital_0/agent_data/hospital_0_cohort_n300_s9999_agent.json
+    num_staff: 4
+  - path: synthetic_data/hospital_small/data/hospital_1/agent_data/hospital_1_cohort_n300_s9999_agent.json
+    num_staff: 1
 booking_days_before_simulation: 3
 call_interval_minutes: auto       # or {min: 10, max: 20}
 ```
@@ -958,7 +961,8 @@ All runs must share the same hospital operating hours and time unit.
 | `hospital_data.preference` / `hospital_data.symptom` in the data config | `hospital_data.first_visit.preference` / `hospital_data.first_visit.symptom` |
 | `from h_adminsim import SupervisorAgent` | `from h_adminsim.agent import SupervisorAgent` |
 | `Evaluator(path).evaluate(['task', 'department', 'rounds'])` | `Evaluator(fv_path=path).evaluate(['fv_task', 'fv_department', 'fv_rounds'])` |
-| `agent_test_data: <dataset>/agent_data` in the simulation config | `agent_data: [<agent data files or folders>]` (e.g. `<dataset>/data`); `agent_test_data` is refused |
+| `agent_test_data: <dataset>/agent_data` in the simulation config | `agent_data: [{path: <agent data file or folder>, num_staff: 1}]` (e.g. `<dataset>/data`); `agent_test_data` is no longer read |
+| `agent_simulate.py --num_staff N --num_workers M` | `num_staff` of each `agent_data` entry; one worker per hospital file (up to the CPUs) |
 | `<dataset>/agent_data/<hospital>_agent.json` | `<dataset>/data/<hospital>/agent_data/<hospital>_<cohort>_agent.json` |
 
 

@@ -30,33 +30,60 @@ def _uses_vllm(model: str) -> bool:
 
 
 
-OLD_AGENT_DATA_KEYS = ('agent_test_data', 'hospital_data', 'cohort_data')
+AGENT_DATA_EXAMPLE = '{path: <dataset>/data/hospital_0/agent_data/hospital_0_<cohort>_agent.json, num_staff: 1}'
+
+
+
+def agent_data_entries(config: Config) -> list[tuple[str, int]]:
+    """
+    The hospitals a simulation config asks to simulate: its ``agent_data`` entries, each ``{path, num_staff}`` with
+    ``path`` an agent data file or a folder of ``*_agent.json`` files (such as a dataset's ``data/`` or one hospital's
+    ``agent_data/``; its hospitals share the entry's staff) and ``num_staff`` the staff talking with its patients at once.
+
+    Args:
+        config (Config): Simulation config.
+
+    Returns:
+        list[tuple[str, int]]: ``(path, num_staff)`` per entry.
+
+    Raises:
+        ValueError: If ``agent_data`` is not a list of such entries.
+    """
+    value = config.agent_data
+    entries = []
+    for entry in value if isinstance(value, list) and value else [value]:
+        valid = isinstance(entry, dict) and set(entry) == {'path', 'num_staff'} and isinstance(entry['path'], str) \
+            and isinstance(entry['num_staff'], int) and not isinstance(entry['num_staff'], bool) and entry['num_staff'] >= 1
+        if not valid:
+            raise ValueError(colorstr("red", f"`agent_data` must list {{path, num_staff}} entries (num_staff a positive "
+                                             f"integer), e.g. `agent_data: [{AGENT_DATA_EXAMPLE}]`; got {entry!r}."))
+        entries.append((entry['path'], entry['num_staff']))
+    return entries
 
 
 
 def snapshot_agent_data(config: Config, output_dir: str) -> None:
     """
-    Copy the agent data the config names (``agent_data``: a file, a folder of ``*_agent.json`` files such as a
-    dataset's ``data/`` or one hospital's ``agent_data/``, or a list of them) into ``<output_dir>/agent_data`` and
-    point ``agent_data`` at the copy (the given value kept in ``agent_data_original``), so the run's workers, a
-    resume and the evaluations read the very data the run used. Run again on its own copy (a resume), nothing changes.
+    Copy the agent data the config names (see `agent_data_entries`) into ``<output_dir>/agent_data`` and point the
+    config at the copies, so the run's workers, a resume and the evaluations read the very data the run used:
+    ``agent_data`` then holds one entry per copied file, with its entry's staff (the given value kept in
+    ``agent_data_original``). Run again on its own copies (a resume), nothing changes.
 
     Args:
         config (Config): Simulation config; its ``agent_data`` is rewritten.
         output_dir (str): The run's output folder.
 
     Raises:
-        KeyError: If the config has no ``agent_data``, or still uses the keys it replaced.
-        FileNotFoundError: If a path it names does not exist, or names no agent data file.
-        ValueError: If two of its files have the same name.
+        FileNotFoundError: If a path does not exist, or holds no agent data file.
+        ValueError: If two files have the same name.
     """
-    old = [key for key in OLD_AGENT_DATA_KEYS if key in config]
-    if old:
-        raise KeyError(colorstr("red", f"{old} are no longer read: list the agent data files or folders under `agent_data` "
-                                       "(e.g. `agent_data: [<dataset>/data/hospital_0/agent_data/hospital_0_<cohort>_agent.json]`)."))
-    files = agent_data_files(config.agent_data)
-    if not files:
-        raise FileNotFoundError(colorstr("red", f"`agent_data` names no agent data file (*{AGENT_DATA_SUFFIX}): {config.agent_data}"))
+    files, staff = [], []
+    for path, num_staff in agent_data_entries(config):
+        found = agent_data_files(path)
+        if not found:
+            raise FileNotFoundError(colorstr("red", f"`agent_data` path {path} holds no agent data file (*{AGENT_DATA_SUFFIX})."))
+        files += found
+        staff += [num_staff] * len(found)
     names = [os.path.basename(f) for f in files]
     repeated = sorted({n for n in names if names.count(n) > 1})
     if repeated:
@@ -64,41 +91,41 @@ def snapshot_agent_data(config: Config, output_dir: str) -> None:
 
     snapshot = os.path.join(output_dir, 'agent_data')
     os.makedirs(snapshot, exist_ok=True)
-    for file in files:
-        target = os.path.join(snapshot, os.path.basename(file))
-        if not (os.path.exists(target) and os.path.samefile(file, target)):
-            shutil.copyfile(file, target)
+    copies = [os.path.join(snapshot, name) for name in names]
+    for file, copy in zip(files, copies):
+        if not (os.path.exists(copy) and os.path.samefile(file, copy)):
+            shutil.copyfile(file, copy)
     for stale in set(os.listdir(snapshot)) - set(names):
         if stale.endswith(AGENT_DATA_SUFFIX):
             os.remove(os.path.join(snapshot, stale))
 
-    given = config.agent_data
-    if not (isinstance(given, (str, os.PathLike)) and os.path.abspath(given) == os.path.abspath(snapshot)):
-        config.agent_data_original = given
-        config.agent_data = snapshot
-    log(f'Agent data of the run: {snapshot} ({len(files)} file(s))')
+    if [os.path.abspath(f) for f in files] != [os.path.abspath(c) for c in copies]:
+        config.agent_data_original = config.agent_data
+    config.agent_data = [{'path': copy, 'num_staff': num_staff} for copy, num_staff in zip(copies, staff)]
+    log(f'Agent data of the run: {snapshot} ({len(files)} file(s), staff {staff})')
 
 
 
 def prepare_run(config: Config, task_types: list[str], output_dir: str) -> None:
     """
     Prepare a run's output folder: copy its agent data into it (see `snapshot_agent_data`), check each scheduling
-    task's policies against the agent data, copy them into the folder (the config then points
-    at the copies), and save the config as ``args.yaml``.
+    task's policies against the agent data, copy them into the folder (the config then points at the copies), and
+    save the config as ``args.yaml``. Afterwards ``config.agent_data`` holds one entry per hospital file.
 
     Args:
-        config (Config): Simulation config (as ``config/agent_simulate.yaml``); its agent data path and policy lists
-                         are rewritten.
+        config (Config): Simulation config (as ``config/agent_simulate.yaml``); its agent data and policy lists are
+                         rewritten.
         task_types (list[str]): Task types to run.
         output_dir (str): The run's output folder.
     """
     os.makedirs(output_dir, exist_ok=True)
     snapshot_agent_data(config, output_dir)
+    files = [path for path, _ in agent_data_entries(config)]
     configs = task_policy_configs(config.schedule_task)
     tasks = {'first_visit': 'first_visit_scheduling', 'follow_up_visit': 'follow_up_visit_scheduling'}
     running = [visit_type for visit_type, task in tasks.items() if task in task_types]    # each task uses its own policies
     for visit_type in running:
-        check_policy_requirements(load_policy_config(configs[visit_type], visit_type), config.agent_data, visit_type)
+        check_policy_requirements(load_policy_config(configs[visit_type], visit_type), files, visit_type)
     pin_policy_config(config.schedule_task, output_dir, running)
     yaml_save(os.path.join(output_dir, 'args.yaml'), config)
 
@@ -146,7 +173,7 @@ def build_simulator(config: Config,
         staff_log_dir (Optional[str], optional): Folder for each staff's own log file (see `Simulator`). Defaults to None.
 
     Returns:
-        Simulator: The simulator; run it on ``config.agent_data``.
+        Simulator: The simulator; run it on agent data files whose hospitals `num_staff` staff simulate.
     """
     policy_configs = task_policy_configs(config.schedule_task)
     policies = {visit_type: load_policy_config(policy_configs[visit_type], visit_type)

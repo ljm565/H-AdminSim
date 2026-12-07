@@ -3,16 +3,14 @@ import sys
 import logging
 import traceback
 from sconf import Config
-from typing import Optional
 import patientsim.utils as pu
 from argparse import ArgumentParser, Namespace
 from concurrent.futures import ProcessPoolExecutor, as_completed
 sys.path.append(os.path.dirname(os.path.abspath(os.path.dirname(__file__))))
 
-from h_adminsim.pipeline.builder import build_simulator, prepare_run
+from h_adminsim.pipeline.builder import agent_data_entries, build_simulator, prepare_run
 from h_adminsim.utils import set_logging, LOGGING_NAME, log
 from h_adminsim.utils.common_utils import replace_none_value
-from h_adminsim.utils.filesys_utils import agent_data_files
 
 
 
@@ -57,14 +55,15 @@ def load_config(config_path: str) -> Config:
     return config
 
 
-def simulate(config: Config, args: Namespace, single_file: Optional[str] = None) -> None:
+def simulate(config: Config, args: Namespace, path: str, num_staff: int) -> None:
     """
-    Build the requested tasks and run the simulator on the agent data (one file, or the configured path).
+    Build the requested tasks and run the simulator on one hospital's agent data.
 
     Args:
         config (Config): Simulation config.
         args (Namespace): Parsed CLI arguments.
-        single_file (Optional[str], optional): Agent data file for this worker; None uses ``config.agent_data``. Defaults to None.
+        path (str): The hospital's agent data file.
+        num_staff (int): Staff simulating the hospital's patients at once.
     """
     if args.logging_dir is not None:
         init_worker_logging(args.logging_dir, config.task_model.replace('/', '_'))
@@ -74,11 +73,11 @@ def simulate(config: Config, args: Namespace, single_file: Optional[str] = None)
         config, 
         args.type, 
         max_patients=args.max_patients, 
-        num_staff=args.num_staff,
+        num_staff=num_staff,
         staff_log_dir=args.staff_log_dir,
     )
     simulator.run(
-        simulation_data_path=config.agent_data if single_file is None else single_file,
+        simulation_data_path=path,
         output_dir=args.output_dir,
         resume=args.resume,
         verbose=args.verbose,
@@ -87,7 +86,8 @@ def simulate(config: Config, args: Namespace, single_file: Optional[str] = None)
 
 def main(args: Namespace) -> None:
     """
-    Prepare the output folder (config, pinned policies) and run the simulation, in parallel over agent data files.
+    Prepare the output folder (agent data, config, pinned policies) and run the simulation: one worker process per
+    hospital file (up to the number of CPUs), each with its ``agent_data`` entry's staff (``num_staff``).
 
     Args:
         args (Namespace): Parsed CLI arguments.
@@ -98,22 +98,23 @@ def main(args: Namespace) -> None:
     # Init config
     config = load_config(args.config)
     config.yaml_file = args.config
-    prepare_run(config, args.type, args.output_dir)   # policies checked and copied into the run folder; args.yaml and workers use the copies
+    prepare_run(config, args.type, args.output_dir)   # agent data and policies copied into the run folder; args.yaml and workers use the copies
+    runs = agent_data_entries(config)     # each hospital file with its staff
 
     # Concurrent staff each log to their own file in the logging folder (whatever the number of workers)
-    args.staff_log_dir = (args.logging_dir or os.path.join(args.output_dir, 'logs')) if args.num_staff > 1 else None
+    args.staff_log_dir = args.logging_dir or os.path.join(args.output_dir, 'logs')
     
-    # Multi-processing
-    simulation_data_files = agent_data_files(config.agent_data)
-    num_workers = min(getattr(args, "num_workers", os.cpu_count() or 1), len(simulation_data_files))
+    # Multi-processing: a worker per hospital file
+    num_workers = min(os.cpu_count() or 1, len(runs))
     if num_workers <= 1:
         bridge_patientsim()
-        try:
-            args.logging_dir = None
-            simulate(config, args)
-        except Exception as e:
-            log(f'Exception occured: {e}', level='error')
-            raise
+        args.logging_dir = None
+        for path, num_staff in runs:
+            try:
+                simulate(config, args, path, num_staff)
+            except Exception as e:
+                log(f'Exception occured: {e}', level='error')
+                raise
     else:
         failures = list()
         if args.logging_dir is None:
@@ -121,7 +122,7 @@ def main(args: Namespace) -> None:
             os.makedirs(args.logging_dir, exist_ok=True)
         
         with ProcessPoolExecutor(max_workers=num_workers) as ex:
-            futures = {ex.submit(simulate, config, args, path): path for path in simulation_data_files}
+            futures = {ex.submit(simulate, config, args, path, num_staff): path for path, num_staff in runs}
             for fut in as_completed(futures):
                 path = futures[fut]
                 try:
@@ -143,10 +144,8 @@ if __name__ == '__main__':
     parser.add_argument('-o', '--output_dir', type=str, required=True, help='Path to save agent test results')
     parser.add_argument('--resume', action='store_true', required=False, help='Continue the stopped processing')
     parser.add_argument('--verbose', action='store_true', required=False, help='Whether logging the each result or not')
-    parser.add_argument('--num_workers', type=int, required=False, default=1, help='Whether execute the code with multi-processing or not')
-    parser.add_argument('--logging_dir', type=str, required=False, default=None, help='Directory for log files: each worker\'s (multiprocessing) and each staff\'s (--num_staff above 1); default: <output_dir>/logs')
+    parser.add_argument('--logging_dir', type=str, required=False, default=None, help='Directory for log files: each worker\'s (one per hospital file when there are several) and each staff\'s (`num_staff` above 1); default: <output_dir>/logs')
     parser.add_argument('--max_patients', type=int, required=False, default=None, help='Patients simulated per hospital (drawn after the seeded shuffle); default: all')
-    parser.add_argument('--num_staff', type=int, required=False, default=1, help='Staff simulating one hospital\'s patients at once, each with their own agents (bookings hold the doctors and devices they may book); default: 1, one patient after another; each staff logs to <logging_dir>/<hospital>_staff_<i>.out')
     args = parser.parse_args()
 
     main(args)

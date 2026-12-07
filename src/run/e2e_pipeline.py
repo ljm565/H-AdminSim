@@ -12,7 +12,7 @@ from h_adminsim.task.opfu_task import OutpatientFollowUpScheduling
 from h_adminsim.task.fhir_manager import FHIRManager
 from h_adminsim.pipeline import DataGenerator, Simulator, HospitalMAS
 from h_adminsim.policy import task_policy_configs
-from h_adminsim.pipeline.builder import prepare_run
+from h_adminsim.pipeline.builder import agent_data_entries, prepare_run
 from h_adminsim.utils import log
 from h_adminsim.utils.mas_utils import init_mas_system
 from h_adminsim.utils.common_utils import replace_none_value
@@ -93,7 +93,7 @@ def main(args: Namespace) -> None:
 
     # Simulation
     output_dir = data_generator.save_dir / 'simulation_results'
-    s_config.agent_data = [str(path) for path in output.agent_data]
+    s_config.agent_data = [{'path': str(path), 'num_staff': 1} for path in output.agent_data]     # the simulator below has one staff
     # The run keeps a copy of its agent data; each scheduling task's policies are checked against it (the data must
     # hold every patient field they require) and copied into the run folder (args.yaml and the tasks use the copies)
     prepare_run(s_config, args.type, str(output_dir))
@@ -176,7 +176,7 @@ def main(args: Namespace) -> None:
     
     log('Simulation started!', color=True)
     simulator.run(
-        simulation_data_path=s_config.agent_data,
+        simulation_data_path=[path for path, _ in agent_data_entries(s_config)],
         output_dir=output_dir,
         resume=args.resume,
         verbose=args.verbose

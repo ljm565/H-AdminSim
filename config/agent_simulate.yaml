@@ -7,12 +7,16 @@ task_model: gpt-5-nano
 vllm_url: http://localhost:8000   # Used only when using vllm.
 
 # Simulation environment
-# Agent data to simulate, one hospital per file: a list of files (`<dataset>/data/<hospital>/agent_data/<hospital>_<cohort>_agent.json`)
-# or folders (all their `*_agent.json`, e.g. `<dataset>/data`). Copied into the run (`<output_dir>/agent_data`)
+# Agent data to simulate, one hospital per file. `path`: a file (`<dataset>/data/<hospital>/agent_data/<hospital>_<cohort>_agent.json`)
+# or a folder (all its `*_agent.json`, e.g. `<dataset>/data`, sharing the entry's staff); `num_staff`: staff talking with
+# patients at once (1: one patient after another). Each hospital file runs in its own worker; copied into `<output_dir>/agent_data`
 agent_data:
-  - hospital_data/primary/data/hospital_0/agent_data/hospital_0_cohort_n200_s9999_agent.json
-  - hospital_data/primary/data/hospital_1/agent_data/hospital_1_cohort_n200_s9999_agent.json
-  - hospital_data/primary/data/hospital_2/agent_data/hospital_2_cohort_n200_s9999_agent.json
+  - path: hospital_data/primary/data/hospital_0/agent_data/hospital_0_cohort_n200_s9999_agent.json
+    num_staff: 1
+  - path: hospital_data/primary/data/hospital_1/agent_data/hospital_1_cohort_n200_s9999_agent.json
+    num_staff: 1
+  - path: hospital_data/primary/data/hospital_2/agent_data/hospital_2_cohort_n200_s9999_agent.json
+    num_staff: 1
 fhir_url: http://localhost:8080/fhir
 integration_with_fhir: False
 
