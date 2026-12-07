@@ -1,4 +1,3 @@
-import os
 import random
 from datetime import timedelta
 from importlib import resources
@@ -36,25 +35,17 @@ if TYPE_CHECKING:
 
 
 class DataSynthesizer:
-    def __init__(self, config: 'Config', existing_data_dir: Optional[str] = None):
+    def __init__(self, config: 'Config'):
         """
-        Set up the data save directory; a new project directory (with ``args.yaml``) unless one is given.
+        Create a new project directory (``<project>/<data_name>``, with the config saved as ``args.yaml``).
 
         Args:
             config (Config): Data synthesis config.
-            existing_data_dir (Optional[str], optional): Existing directory to save data into instead of a new project directory. Defaults to None.
         """
-        # Initialize configuration, path and save directory
         self.config = config
         self._n = self.config.hospital_data.hospital_n
-        if existing_data_dir is None:
-            self.save_dir = make_project_dir(self.config)
-            self.data_save_dir = self.save_dir / 'data'
-            yaml_save(self.save_dir / 'args.yaml', self.config)
-            os.makedirs(self.data_save_dir, exist_ok=True)
-        else:
-            self.data_save_dir = existing_data_dir
-            os.makedirs(self.data_save_dir, exist_ok=True)
+        self.save_dir = make_project_dir(self.config)
+        yaml_save(self.save_dir / 'args.yaml', self.config)
         getcontext().prec = 10
         
 
@@ -73,7 +64,7 @@ class DataSynthesizer:
             with_follow_up (bool, optional): If True, doctor schedules extend beyond the simulation window by the follow-up extra days. Defaults to False.
 
         Returns:
-            Information: Hospital ``metadata``, ``department``, ``doctor`` and an empty ``patient``.
+            Information: Hospital ``metadata``, ``department`` and ``doctor``.
 
         Raises:
             AssertionError: If the follow-up extra days are negative or the department/doctor counts are inconsistent.
@@ -195,7 +186,6 @@ class DataSynthesizer:
             metadata=metadata,
             department=department_info,
             doctor=doctor_info,
-            patient={},
         )
 
         # Data sanity check

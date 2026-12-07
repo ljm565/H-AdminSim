@@ -291,6 +291,26 @@ def iso_to_date(iso_time: Union[str, datetime]) -> str:
 
 
 
+def resolve_valid_from(condition: dict, current_time: Union[str, datetime]) -> Optional[str]:
+    """
+    The date a first-visit patient with a ``date`` preference asks to start from: ``valid_from_offset_days`` days
+    after the call, or their fixed ``valid_from``.
+
+    Args:
+        condition (dict): The patient's agent-data record or constraint (``valid_from``, ``valid_from_offset_days``).
+        current_time (Union[str, datetime]): The call's time.
+
+    Returns:
+        Optional[str]: ISO date, or None if the patient gives none.
+    """
+    offset = condition.get('valid_from_offset_days')
+    if offset is not None:
+        return str((str_to_datetime(current_time) + timedelta(days=offset)).date())
+    valid_from = condition.get('valid_from')
+    return None if valid_from in (None, 'N/A') else valid_from
+
+
+
 def generate_random_iso_time_between(min_iso_time: Union[str, datetime],
                                      max_iso_time: Union[str, datetime],
                                      epsilon: float = 1e-6) -> str:

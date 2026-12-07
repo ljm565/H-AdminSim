@@ -1,7 +1,8 @@
 import os
 from tqdm import tqdm
-from typing import Optional, TYPE_CHECKING
+from typing import Optional
 
+from h_adminsim.tools.agent_data_builder import AgentDataBuilder
 from h_adminsim.utils import Information, colorstr, log
 from h_adminsim.utils.fhir_utils import (
     get_slot_id,
@@ -13,7 +14,7 @@ from h_adminsim.utils.fhir_utils import (
     get_healthcareservice_id,
 )
 from h_adminsim.registry.variables import PRIORITY_MAP
-from h_adminsim.utils.filesys_utils import json_load, json_save_fast, get_files
+from h_adminsim.utils.filesys_utils import json_load, json_save_fast
 from h_adminsim.utils.common_utils import (
     get_iso_time,
     get_utc_offset,
@@ -21,23 +22,19 @@ from h_adminsim.utils.common_utils import (
     convert_segment_to_time,
 )
 
-if TYPE_CHECKING:
-    from sconf import Config
 
 
 
 class DataConverter:
-    def __init__(self, config: 'Config'):
+    def __init__(self, hospital_path: str, cohort_path: str):
         """
-        Collect the synthesized hospital data files under ``<project>/<data_name>/data``.
+        Collect the hospitals to convert and their patient cohorts.
 
         Args:
-            config (Config): Data synthesis config (uses ``fhir_url``, ``project`` and ``data_name``).
+            hospital_path (str): A hospital file or a folder of them.
+            cohort_path (str): A cohort file or a folder of them (see `AgentDataBuilder.pair`).
         """
-        # Initialize configuration
-        self.fhir_url = config.fhir_url
-        data_dir = os.path.join(config.project, config.data_name, 'data')
-        self.data_files = get_files(data_dir, ext='json')
+        self.data_files = AgentDataBuilder.pair(str(hospital_path), str(cohort_path))
 
 
     @staticmethod
@@ -903,28 +900,34 @@ class DataConverter:
                  output_dir: str,
                  sanity_check: bool = False) -> list[Information]:
         """
-        Convert every synthesized data file into FHIR resources and save them.
+        Convert every hospital and its cohort's patients into FHIR resources and save them. No appointment is made:
+        patients book theirs in the simulation.
 
         Args:
             output_dir (str): Directory to save the resources as `.fhir.json` files.
             sanity_check (bool, optional): If True, check the saved files are unique. Defaults to False.
 
         Returns:
-            list[Information]: The converted resources (practitioners, roles, devices, services, schedules, slots, patients, appointments) per file.
+            list[Information]: The converted resources (practitioners, roles, devices, services, schedules, slots, patients) per hospital.
         """
         os.makedirs(output_dir, exist_ok=True)
         all_resources = list()
         
-        for data_file in tqdm(self.data_files, desc='Converting to FHIR data..'):
-            data = json_load(data_file)
+        for hospital_file, cohort_file in tqdm(self.data_files, desc='Converting to FHIR data..'):
+            data = json_load(hospital_file)
+            cohort = json_load(cohort_file)
             practitioners = DataConverter.data_to_practitioner(data, output_dir, sanity_check)
             practitionerroles = DataConverter.data_to_practitionerrole(data, output_dir, sanity_check)
             devices = DataConverter.data_to_device(data, output_dir, sanity_check)
             healthcareservices = DataConverter.data_to_healthcareservice(data, output_dir, sanity_check)
             schedules = DataConverter.data_to_schedule(data, output_dir, sanity_check)
             slots = DataConverter.data_to_slot(data, output_dir, sanity_check)
-            patients = DataConverter.data_to_patient(data, output_dir, sanity_check)
-            appointments = DataConverter.data_to_appointment(data, output_dir, sanity_check)
+            patients = DataConverter.data_to_patient({
+                **data,
+                'patient': {name: [{'department': patient['first_visit']['department'],
+                                    **{k: patient[k] for k in ('gender', 'telecom', 'birthDate', 'identifier', 'address')}}]
+                            for name, patient in cohort['patient'].items()},
+            }, output_dir, sanity_check)
 
             information = Information(
                 practitioners=practitioners,
@@ -934,7 +937,6 @@ class DataConverter:
                 schedules=schedules,
                 slots=slots,
                 patients=patients,
-                appointments=appointments
             )
             all_resources.append(information)
         

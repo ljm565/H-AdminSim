@@ -212,6 +212,9 @@ simulator.run(
 ---
 ## Components Details ⚙️
 ### 1. Data synthesis
+A dataset holds `hospital/` (each hospital's departments, doctors, tests and test devices, with their fixed schedules), `cohort/` (each hospital's patients, `<hospital>_cohort.json`), `agent_data/` (the two together, ready to simulate) and optionally `fhir_data/`.
+Hospitals and patients are drawn separately, so the number of patients is set directly (`hospital_data.n_patients`): the first-visit patients are split over the departments in proportion to their capacity (free consultation slots), then over each department's doctors at random in the same proportion; a `follow_up_visit.ratio` share of them also need tests (a combination that fits the calendar: the patient's department first, other departments with `cross_department_test_prob`, each test after those it depends on) and a follow-up.
+When the cohorts are drawn, the load of each department, doctor and test (bookings over free slots) is logged, with a warning from 0.8 (bookings are likely to spill past the simulated days) and what would bring it under (more days, fewer patients); the simulation warns again with its own settings.
 ```python
 from h_adminsim.pipeline import DataGenerator
 
@@ -243,7 +246,11 @@ data_generator.build(
     symptom_file_path="disease_symptom_pair.json",
 )
 
-# 2.4. When you want to upload the synthesized data to your own FHIR server (optional)
+# 2.4. Another patient cohort for hospitals synthesized before (e.g. after changing `n_patients` or `cohort_seed`):
+# the hospitals are copied into the new dataset and only the patients are drawn
+data_generator.build(hospital_dir='synthetic_data/hospital_small/hospital')
+
+# 2.5. When you want to upload the synthesized data to your own FHIR server (optional)
 # Provide your FHIR server URL
 data_generator.upload_to_fhir(
     fhir_data_dir=data_generator.save_dir / "fhir_data",
@@ -256,15 +263,17 @@ data_generator.upload_to_fhir(
 ```yaml
 # Base
 seed: 9999
+cohort_seed: 9999              # Seed of the patient cohorts: change it (or n_patients) to draw other patients for the same hospitals
 
 # FHIR server url
 fhir_url: http://localhost:8080/fhir    # Optional: set your FHIR server URL here
 
 # Data configs
 project: ./synthetic_data/
-data_name: hospital_small    # Output path: ./synthetic_data/hospital_small/data
+data_name: hospital_small    # Output: ./synthetic_data/hospital_small/{hospital,cohort,agent_data}
 hospital_data:
     hospital_n: 10           # Number of hospitals to synthesize
+    n_patients: 300        # First-visit patients drawn for each hospital (split over departments by capacity)
     start_date:
         min: 2025-03-17      # ISO format: YYYY-MM-DD
         max: 2025-09-21      
@@ -282,9 +291,9 @@ hospital_data:
     doctor_per_department:
         min: 1
         max: 1
-    working_days:                   # Number of days each doctor works during the simulation period
-        min: 5
-        max: 7
+    working_days:                   # Number of days each doctor works within `days`, randomly assigned. Scaled up by the same ratio when `doctor_schedule_extra_days_after` extends the window
+        min: 3
+        max: 4
     doctor_capacity_per_hour:
         min: 1
         max: 4
@@ -292,9 +301,6 @@ hospital_data:
     schedule_coverage_ratio:        # Proportion of fixed schedules relative to total working hours
         min: 0.4
         max: 0.6
-    appointment_coverage_ratio:   # Proportion of appointments scheduled outside fixed schedules
-        min: 0.2
-        max: 0.5
     first_visit:
         preference:
             type: ['asap', 'doctor', 'date']    # Types of patient scheduling preferences
@@ -302,32 +308,68 @@ hospital_data:
         symptom:
             type: ['simple', 'with_history']    # 'simple' = no referral; 'with_history' = referral case
             probs: [0.7, 0.3]                   # Probability distribution for symptom types
-    follow_up_visit:                            # Required only when `follow_up_visit` is in the DataGenerator task
-        doctor_schedule_extra_days_before: 7    # Clinic days added before `start_date` to hold each patient's prior first visit (must exceed `simulation_start_day_before` of the Simulator)
-        doctor_schedule_extra_days_after: 7     # Clinic days added after the period so a late follow-up consultation still has a clinic day
-        n_machines_per_test:                    # Number of devices per test
+        valid_from_offset_days:                 # A `date` patient asks for a date this many days after their call
             min: 1
-            max: 2
-        test_per_department:                    # Number of diagnostic tests per department
-            min: 2
-            max: 4
-        test_has_schedule_prob: 0.5             # Probability that a test has at least one fixed schedule
-        test_fixed_schedule_ratio:              # Proportion of a test's fixed schedules relative to total working hours
-            min: 0.05
-            max: 0.1
-        test_day_closed_prob: 0.3               # Probability that a test is closed on a given day
-        test_per_patient:                       # Number of tests each follow-up patient needs
-            trial: 20                           # Max attempts to sample a feasible test combination
-            min: 2
             max: 3
-        test_schedule_appointment_ratio:        # Proportion of a test's vacant slots pre-filled with other appointments
-            min: 0.2
-            max: 0.4
-        cross_department_test_prob: 0.2         # Probability of tests from other departments
-        include_consultation: True              # Whether to include a post-test doctor consultation
+    follow_up_visit:
+        doctor_schedule_extra_days_before: 7    # Clinic days added before `start_date`, holding each patient's prior first visit. Must exceed `booking_days_before_simulation` (simulation config)
+        doctor_schedule_extra_days_after: 7     # Clinic days added after `end_date`, so a late follow-up consultation still has a clinic day. Tests and the simulation clock stay within `days`
+        n_machines_per_test:
+            min: 1
+            max: 3
+        test_per_department:
+            min: 1
+            max: 6
+        test_has_schedule_prob: 0.2             # Probability that a test has at least one fixed schedule
+        test_fixed_schedule_ratio:              # Proportion of a test's fixed schedules relative to total working hours
+            min: 0.02
+            max: 0.05
+        test_day_closed_prob: 0.4
+        test_per_patient:
+            trial: 20
+            min: 1
+            max: 4
+        cross_department_test_prob: 0.2             # Probability of tests from other departments
+        ratio: 0.3                                      # Share of the first-visit patients who also get a follow-up visit
         preference:
-            type: ['throughput_max', 'visit_min', 'stay_min', 'indifferent']    # Types of follow-up patient preferences
+            type: ['throughput_max', 'visit_min', 'stay_min', 'indifferent']    # Types of patient preferences.
 ```
+</details>
+<details>
+<summary>Patient cohort format (to write your own cohort)</summary>
+
+A cohort goes with one hospital file (`<hospital>.json` with `<hospital>_cohort.json`); give your own to a simulation through `cohort_data` (see the simulation config below). Doctors and test codes must be the hospital's, and the file is checked when the agent data is built.
+```json
+{
+    "seed": 9999,
+    "patient": {
+        "Jane Doe": {
+            "gender": "female",
+            "telecom": [{"system": "phone", "value": "010-1234-5678", "use": "mobile"}],
+            "birthDate": "1985-04-02",
+            "identifier": [{"value": "850402-2345678", "use": "official"}],
+            "address": [{"type": "postal", "text": "12, Example-ro, Seoul", "use": "home"}],
+            "occupation": "Teacher",
+            "distance": "near",
+            "first_visit": {
+                "department": "cardiology",
+                "attending_physician": "Dr. John Smith",
+                "preference": ["date", "asap"],
+                "symptom_level": "simple",
+                "valid_from_offset_days": 2
+            },
+            "follow_up_visit": {
+                "required_tests": ["IMCAR-T02", "IMCAR-T04"],
+                "preference": ["visit_min", "throughput_max"],
+                "unavailable": null
+            }
+        }
+    }
+}
+```
+* `first_visit.attending_physician` must be a doctor of `first_visit.department`. With a `date` preference, give `valid_from_offset_days` (the patient asks for a date that many days after their call) or a fixed `valid_from` (ISO date).
+* `first_visit.symptom` (a disease of the department, as in the symptom file) is optional: without it, one is drawn from the patient's name and the cohort's `seed`, so the same cohort always gives the same agent data.
+* `follow_up_visit` is optional; `required_tests` are the hospital's test codes in order, each after the tests it depends on. A follow-up whose tests do not fit even an empty calendar is warned about (its tests are deferred in the simulation).
 </details>
 <details>
 <summary>Custom data examples</summary>
@@ -747,6 +789,7 @@ simulator = Simulator(
     fhir_url=None,
     fhir_max_connection_retries=5,
     random_seed=9999,
+    call_interval=None,     # (min, max) minutes between patients' calls; None: bookings move the clock (period / patients)
 )
 ##############################################################
 
@@ -803,11 +846,30 @@ simulator = Simulator(
 <summary>How concurrent staff share the hospital</summary>
 
 - **Locks on what a booking may touch.** From the dialogue until the booking is made, a first-visit booking holds every doctor of the patient's department, and a follow-up booking holds the attending doctor and the devices of the required tests. Another staff who needs one of them waits; intake and bookings in other departments go on at the same time. The same holds for cancellations, rescheduling, waiting-list updates and no-show rebooking calls, and a patient is handled by one staff at a time.
-- **Time.** Each call works at the hospital time it started at, so its proposals are graded against the calendar as that staff sees it; its bookings move the hospital clock on. A follow-up is still called only after the patient's first visit has finished.
+- **Time.** Each call works at the hospital time it started at, so its proposals are graded against the calendar as that staff sees it; its bookings move the hospital clock on (with a `call_interval`, calls do as they come in). A follow-up is still called only after the patient's first visit has finished.
 - **Results.** The result file is rewritten (atomically: never half-written) as calls finish, at most every `save_interval` seconds, and at the end, on an error or on an interruption (which first waits for the calls in progress). Rows follow the order in which the calls finished. `resume=True` works as before.
 - **Logs.** With `staff_log_dir`, each staff's calls (dialogues included) are logged to `<staff_log_dir>/<hospital>_staff_<i>.out`, and the main output keeps which staff took which call and when it finished, the results, and the staff's warnings and errors, tagged `[staff i]`. Without it, everything goes to the main output, each staff's lines tagged `[staff i]`.
 - **Limits.** Not supported with FHIR integration. A concurrent run is not reproducible from its seed (the order of calls depends on the LLMs' response times); `num_staff=1` runs exactly as before. All staff share the policies, so a custom policy must not keep per-call state on itself.
 - **CLI.** `python src/run/agent_simulate.py ... --num_staff 4` (one hospital file per worker with `--num_workers`, several staff within each). Staff logs go to `--logging_dir` (default `<output_dir>/logs`).
+</details>
+<details>
+<summary>Clock, load warnings and deferred bookings</summary>
+
+- **Clock.** With `call_interval=(min, max)` (CLI: `call_interval_minutes: {min: , max: }`), the hospital clock moves on by a random gap in that range as each call comes in, and each call is made at its own time; bookings leave the clock as it is. With `None` (`auto`), each booking moves it on by up to the scheduling period divided by the number of patients, as before.
+- **Load warnings.** Before each hospital is simulated, the load of each department, doctor and test by the patients it simulates (with `max_patients`, the protection ratio of a `capacity_protection` policy and, with a call interval, the time the calls take to come in) is logged, warned from 0.8. The number of staff does not change it: it changes only how long the run takes.
+- **Deferred bookings.** When nothing in the booking period fits a request, the staff says so and that the hospital will contact the patient: nothing is booked, the record's `status` is `deferred`, and it is graded right only when no slot fitted indeed (else `deferred although a slot was available`). A follow-up books the tests that fit and records the rest in `deferred_tests`; with none, it is deferred as a whole. A deferred first visit drops the patient's follow-up. `run_analysis` counts deferrals, by cause (capacity, or the capacity protection).
+</details>
+<details>
+<summary>Simulation config (CLI, <code>config/agent_simulate.yaml</code>)</summary>
+
+```yaml
+# Hospitals and their patient cohorts (files, or folders pairing `<hospital>.json` with `<hospital>_cohort.json`),
+# built into the run's agent data (`<output_dir>/agent_data`); instead of the two, `agent_test_data` runs prebuilt agent data
+hospital_data: synthetic_data/hospital_small/hospital
+cohort_data: synthetic_data/hospital_small/cohort
+booking_days_before_simulation: 3
+call_interval_minutes: auto       # or {min: 10, max: 20}
+```
 </details>
 
 &nbsp;

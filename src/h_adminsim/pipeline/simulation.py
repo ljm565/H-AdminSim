@@ -14,6 +14,7 @@ from h_adminsim.task.opfu_task import OutpatientFollowUpScheduling
 from h_adminsim.task.fhir_manager import FHIRManager
 from h_adminsim.tools.data_converter import DataConverter
 from h_adminsim.environment.hospital import HospitalEnvironment
+from h_adminsim.tools.load_estimator import demands_from_agent_data, estimate_load, log_load_report, protection_ratio
 from h_adminsim.registry.variables import SCHEDULE_STATUS, NOSHOW_REBOOK_STATUS
 from h_adminsim.utils import colorstr, log, staff_log_files, staff_scope
 from h_adminsim.utils.filesys_utils import json_load, json_save_fast, get_files
@@ -44,7 +45,8 @@ class Simulator:
                  max_patients: Optional[int] = None,
                  num_staff: int = 1,
                  save_interval: float = 10.0,
-                 staff_log_dir: Optional[str] = None):
+                 staff_log_dir: Optional[str] = None,
+                 call_interval: Optional[tuple[float, float]] = None):
         """
         Set up the simulator.
 
@@ -78,6 +80,12 @@ class Simulator:
                                                      finishes, the results, and the staff's warnings and errors, tagged
                                                      ``[staff i]``. None logs the staff to the main output, tagged.
                                                      Defaults to None.
+            call_interval (Optional[tuple[float, float]], optional): ``(min, max)`` minutes between patients' calls:
+                                                                     the clock moves on by a random gap in that range
+                                                                     as each call comes in (bookings leave it as it
+                                                                     is). None moves it on at each booking by up to
+                                                                     the scheduling period divided by the number of
+                                                                     patients. Defaults to None.
 
         Raises:
             ValueError: If `max_patients` or `num_staff` is below 1, or if `num_staff` is above 1 with FHIR
@@ -104,6 +112,7 @@ class Simulator:
         self.num_staff = num_staff
         self.save_interval = save_interval
         self.staff_log_dir = staff_log_dir
+        self.call_interval = call_interval
         self.random_seed = random_seed
         self.max_patients = max_patients
         self._results_lock = threading.Lock()
@@ -834,6 +843,29 @@ class Simulator:
             return fn(*args)
 
 
+    def _report_load(self, agent_simulation_data: dict, hospital_name: str) -> None:
+        """
+        Log the load of a hospital's doctors and devices by the patients this run simulates, with its clock settings
+        and its follow-up policies' capacity protection (see `log_load_report`).
+
+        Args:
+            agent_simulation_data (dict): Shuffled simulation data (see `_shuffle_data`).
+            hospital_name (str): Hospital name, for the messages.
+        """
+        visits = agent_simulation_data['agent_data']
+        first = [x for x in visits if x[0]['visit_type'] == 'first_visit']
+        follow = [x for x in visits if x[0]['visit_type'] == 'follow_up_visit'] + \
+            list(agent_simulation_data['_pending_followups'].values()) + list(agent_simulation_data['_ready_followups'])
+        loads = estimate_load(
+            agent_simulation_data,
+            demands_from_agent_data(first, follow),
+            start_day_before=self.simulation_start_day_before,
+            call_interval=self.call_interval,
+            protection_ratio=protection_ratio(getattr(self.task.get('follow_up_visit_scheduling'), 'policies', None)),
+        )
+        log_load_report(loads, hospital_name, len(first) or len(follow), self.call_interval)
+
+
     def _simulate_hospital(self,
                            agent_simulation_data: dict,
                            agent_results: dict,
@@ -903,6 +935,7 @@ class Simulator:
                 call = Simulator._next_call(environment, first_queue, ready, {c['patient'] for _, c in in_flight.values()}) \
                     if free else None
                 if call is not None:
+                    environment.advance_for_call()     # A call comes in (with `call_interval`; bookings move the clock otherwise)
                     staff = free.pop(0)
                     if pool is None:
                         finish(call, run_call(self.staff[staff], call))
@@ -985,6 +1018,7 @@ class Simulator:
                     self.fhir_max_connection_retries,
                     self.simulation_start_day_before,
                     noshow=self.noshow,
+                    call_interval=self.call_interval,
                 )
                 if self.num_staff > 1:
                     environment.enable_concurrency()
@@ -997,6 +1031,9 @@ class Simulator:
                     agent_simulation_data, agent_results, done_patients, virtual_first_visits = \
                         Simulator._resume_results(agent_simulation_data, save_path)
                     environment.resume(agent_results, virtual_first_visits=virtual_first_visits)
+
+                # How loaded the doctors and devices are by the patients simulated here
+                self._report_load(agent_simulation_data, basename)
 
                 # Data per patient (each staff logging to their own file, when they have a folder)
                 hospital = {'hospital': basename, 'hospital_index': hospital_index, 'hospitals': len(agent_simulation_data_files)}

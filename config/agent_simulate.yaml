@@ -7,12 +7,16 @@ task_model: gpt-5-nano
 vllm_url: http://localhost:8000   # Used only when using vllm.
 
 # Simulation environment
-agent_test_data: hospital_data/primary/agent_data
+# Hospitals and their patient cohorts (files, or folders pairing `<hospital>.json` with `<hospital>_cohort.json`),
+# built into the run's agent data (`<output_dir>/agent_data`); instead of the two, `agent_test_data` runs prebuilt agent data
+hospital_data: hospital_data/primary/hospital
+cohort_data: hospital_data/primary/cohort
 fhir_url: http://localhost:8080/fhir
 integration_with_fhir: False
 
 # Hospital environment
 booking_days_before_simulation: 3       # Number of days before the simulation date when appointment booking can start
+call_interval_minutes: auto              # Minutes between patients' calls, {min: , max: } (the clock moves on as each call comes in); auto: by up to the period / number of patients at each booking
 fhir_max_connection_retries: 5          # Maximum number of retry attempts when retrieving data from the FHIR server
 
 # Simulation conditions

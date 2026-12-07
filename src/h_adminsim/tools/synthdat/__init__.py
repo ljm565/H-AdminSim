@@ -1,2 +1,2 @@
-from .first_visit_synthesizer import FirstVisitDataSynthesizer
-from .followup_data_synthesizer import FollowUpDataSynthesizer
+from .hospital_synthesizer import HospitalSynthesizer
+from .cohort_synthesizer import CohortSynthesizer

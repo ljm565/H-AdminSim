@@ -8,6 +8,7 @@ import yaml
 
 from h_adminsim.registry.errors import PolicyError
 from h_adminsim.registry.policy import POLICY_RENAMED_HOOKS
+from h_adminsim.registry.variables import SCHEDULE_STATUS
 from h_adminsim.utils import log, colorstr
 from h_adminsim.utils.common_utils import decode_non_finite
 from h_adminsim.utils.filesys_utils import get_files, json_load, json_save_fast
@@ -44,7 +45,8 @@ def _task_records(task: Optional[dict]) -> list:
 def _latest_bookings(records: list) -> list:
     """
     Each patient's latest successful booking of one task, in booking order, with the ``negotiation_metrics`` of the
-    patient's original booking when a later one (moved by the simulation) carries none.
+    patient's original booking when a later one (moved by the simulation) carries none. A deferral (nothing booked,
+    the hospital to call back) is no booking: it stays among the records.
 
     Args:
         records (list): The task's result records.
@@ -55,7 +57,8 @@ def _latest_bookings(records: list) -> list:
     latest, decided = {}, {}
     for r in records:
         booking = r['pred']
-        if r['status'] is not True or not isinstance(booking, dict) or 'patient' not in booking:
+        if r['status'] is not True or not isinstance(booking, dict) or 'patient' not in booking \
+                or booking.get('status') == SCHEDULE_STATUS['deferred']:
             continue
         name = booking['patient']
         if 'negotiation_metrics' in booking:

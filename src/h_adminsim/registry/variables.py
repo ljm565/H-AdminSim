@@ -27,6 +27,7 @@ SCHEDULE_STATUS = {
     'cancelled': 'cancelled',
     'not_yet': 'not_yet',
     'no_show': 'no_show',
+    'deferred': 'deferred',     # No slot in the booking period for the request: the hospital is to contact the patient (not booked)
 }
 NOSHOW_REBOOK_STATUS = {        # A no-show booking's rebooking call: yet to come, never made, or simulated
     'pending': 'pending',

@@ -37,7 +37,8 @@ class HospitalEnvironment:
                  fhir_url: Optional[str] = None,
                  fhir_max_connection_retries: int = 5,
                  start_day_before: float = 3,
-                 noshow: Optional[dict] = None):
+                 noshow: Optional[dict] = None,
+                 call_interval: Optional[tuple[float, float]] = None):
         """
         Hospital state for a simulation: current time, patient schedules, waiting list, test capacity, FHIR cache.
 
@@ -51,12 +52,23 @@ class HospitalEnvironment:
                                                is missed with `prob` when the clock reaches its first appointment, and
                                                its patient then calls to rebook with `rebook_prob`. None disables
                                                no-shows. Defaults to None.
+            call_interval (Optional[tuple[float, float]], optional): ``(min, max)`` minutes between calls: the clock
+                                                                     moves on by a random gap in that range at each
+                                                                     call (see `advance_for_call`), and bookings leave
+                                                                     it as it is. None moves it on at each booking by
+                                                                     up to the scheduling period divided by the
+                                                                     number of patients. Defaults to None.
 
         Raises:
-            ValueError: If `noshow` names an unknown visit type.
+            ValueError: If `noshow` names an unknown visit type, or `call_interval` is not a range of minutes.
         """
         # FHIR manager
         self.fhir_manager = FHIRManager(fhir_url) if fhir_url else None
+
+        # Time between calls
+        if call_interval is not None and not 0 <= call_interval[0] <= call_interval[1]:
+            raise ValueError(colorstr("red", f"`call_interval` must be (min, max) minutes with 0 <= min <= max, got {call_interval}."))
+        self.call_interval = call_interval
 
         # No-show model
         self.noshow = noshow or {}
@@ -403,6 +415,17 @@ class HospitalEnvironment:
                     del self._claims[patient]
                 if released:
                     self.update_patient_status()
+
+
+    def advance_for_call(self) -> None:
+        """
+        Move the hospital clock on as a new call comes in, by a random gap within `call_interval` (a no-op without it).
+        """
+        if self.call_interval is None:
+            return
+        with self.state_lock:
+            gap = timedelta(minutes=random.uniform(*self.call_interval))
+            self.update_current_time(new_time=(str_to_datetime(self._current_time) + gap).isoformat(timespec='seconds'))
 
 
     def _calculate_max_time_increment(self) -> float:
@@ -820,8 +843,8 @@ class HospitalEnvironment:
                 if not (isinstance(status, bool) and status):
                     continue
 
-                # Retrieval-only records (a cancel/reschedule tool's identified index) carry no booking
-                if not isinstance(pred, dict) or 'patient' not in pred:
+                # Retrieval-only records (a cancel/reschedule tool's identified index) and deferrals carry no booking
+                if not isinstance(pred, dict) or 'patient' not in pred or pred.get('status') == SCHEDULE_STATUS['deferred']:
                     continue
 
                 # Mirror update_env: the booking is recorded even when its consultation slot is empty
@@ -1109,7 +1132,10 @@ class HospitalEnvironment:
             self.update_fhir(fhir_resources)
             with self.state_lock:
                 self.patient_schedules.append(patient_schedule)
-                self.update_current_time()
+                if self.call_interval is None:     # Bookings move the clock on, unless calls do (see `advance_for_call`)
+                    self.update_current_time()
+                else:
+                    self.update_patient_status()
                 
                 # To avoid None case of follow-up appointment
                 if patient_schedule['schedule']:

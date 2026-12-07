@@ -10,6 +10,7 @@ STATUS_CODES = {
     'simulation': 'incomplete simulation',
     'schedule': 'invalid schedule',
     'duration': 'wrong duration',
+    'deferral': 'deferred although a slot was available',
     'conflict': {
         'physician': 'physician conflict', 
         'time': 'time conflict'

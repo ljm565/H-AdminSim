@@ -212,6 +212,7 @@ class OutpatientFollowUpScheduling(OutpatientTask):
                        environment: "HospitalEnvironment") -> None:
         """
         Book a follow-up prediction: append each test's device slot + the follow-up consultation slot, then sync the env.
+        A deferred booking (no test fit the booking period) books nothing.
 
         Args:
             status (bool): Whether the scheduling task was successful. If True, FHIR resources may be updated.
@@ -220,6 +221,7 @@ class OutpatientFollowUpScheduling(OutpatientTask):
             test_information (dict): Test device schedules to update in place.
             environment (HospitalEnvironment): Hospital environment.
         """
+        status = status and prediction.get('status') != SCHEDULE_STATUS['deferred']
         if status:
             device_to_schedule = {device: info['schedule'] for _, tests in test_information.items() for test in tests for device, info in test['devices'].items()}
             

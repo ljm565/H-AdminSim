@@ -1,5 +1,6 @@
 # Base
 seed: 9999
+cohort_seed: 9999              # Seed of the patient cohorts: change it (or n_patients) to draw other patients for the same hospitals
 
 # FHIR server url
 fhir_url: http://localhost:8080/fhir
@@ -9,6 +10,7 @@ project: ./hospital_data/
 data_name: tertiary
 hospital_data:
     hospital_n: 3
+    n_patients: 1500       # First-visit patients drawn for each hospital (split over departments by capacity)
     start_date:
         min: 2025-03-17      # ISO format: YYYY-MM-DD
         max: 2025-09-21      # ISO format: YYYY-MM-DD
@@ -36,9 +38,6 @@ hospital_data:
     schedule_coverage_ratio:        # If the doctor has a fixed schedule, the proportion of that schedule relative to the total working hours.
         min: 0.4
         max: 0.6
-    appointment_coverage_ratio:   # Proportion of appointment time scheduled with patients outside the doctor's fixed schedule.
-        min: 0.2
-        max: 0.5
     first_visit:
         preference:
             type: ['asap', 'doctor', 'date']    # Types of patient preferences.
@@ -46,6 +45,9 @@ hospital_data:
         symptom:
             type: ['simple', 'with_history']    # Types of patient history.
             probs: [0.2, 0.8]                   # Types probability distribution.
+        valid_from_offset_days:                 # A `date` patient asks for a date this many days after their call
+            min: 1
+            max: 3
     follow_up_visit:
         doctor_schedule_extra_days_before: 7    # Clinic days added before `start_date`, holding each patient's prior first visit. Must exceed `booking_days_before_simulation` (simulation config)
         doctor_schedule_extra_days_after: 7     # Clinic days added after `end_date`, so a late follow-up consultation still has a clinic day. Tests and the simulation clock stay within `days`
@@ -64,10 +66,7 @@ hospital_data:
             trial: 20
             min: 1
             max: 4
-        test_schedule_appointment_ratio:            # Proportion of a test's appontment schedules relative to vacant slots
-            min: 0.2
-            max: 0.4
         cross_department_test_prob: 0.2             # Probability of tests from other departments
-        include_consultation: True                 # Whether to include post-test doctor consultation
+        ratio: 0.3                                      # Share of the first-visit patients who also get a follow-up visit
         preference:
             type: ['throughput_max', 'visit_min', 'stay_min', 'indifferent']    # Types of patient preferences.

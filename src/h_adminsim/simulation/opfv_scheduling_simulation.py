@@ -173,6 +173,10 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
         if prediction['type'] == 'text':
             return prediction['result']
 
+        # Nothing in the booking period fits: the hospital is to contact the patient
+        elif prediction['type'] == 'deferred':
+            return self.DEFERRAL_REPLY
+
         # Tool calling result
         elif prediction['type'] == 'tool':
             if reply_type == 'scheduling':
@@ -243,8 +247,9 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
                                                                     for `tool_calling`. Defaults to None.
 
         Returns:
-            Optional[Union[str, dict]]: The schedule dict, the input as a string if `reasoning` parsing fails,
-                                        or None for an unknown strategy.
+            Optional[Union[str, dict]]: The schedule dict, ``{'deferred': True}`` when the reasoning answer defers,
+                                        the input as a string if `reasoning` parsing fails, or None when a tool
+                                        found no slot (or for an unknown strategy).
         """
         if strategy == 'reasoning':
             try:
@@ -260,7 +265,9 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
                             return data
                 else:
                     text_dict = data
-                
+
+                if text_dict.get('deferred') is True:     # Nothing in the booking period fits the request
+                    return {'deferred': True}
                 assert len(text_dict) == 1 and all(k in text_dict for k in ['schedule'])   # Basic sanity check
                 key = list(text_dict['schedule'].keys())[0]
                 text_dict['schedule'][key]['start'] = float(text_dict['schedule'][key]['start'])
@@ -272,6 +279,8 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
                 return str(data)
         
         elif strategy == 'tool_calling':
+            if not data.get('doctor') or not data.get('schedule'):      # No slot fits the request in the booking period
+                return None
             doctor = data['doctor'][0]
             duration = filtered_doctor_information['doctor'][doctor]['outpatient_duration']
             date, st_hour = iso_to_date(data['schedule'][0]), iso_to_hour(data['schedule'][0])
@@ -406,6 +415,11 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
                 return {'action': 'schedule_fail', 'new_schedule': None,
                         'status_code': STATUS_CODES['format']}
 
+            # No slot fits the request at all (a deferral): nothing earlier, so the patient waits on the list
+            if new_schedule is None:
+                self.environment.add_waiting_list(idx, True)
+                return {'action': 'waiting_list', 'new_schedule': None, 'status_code': None}
+
             if self.sanity_checker is not None:
                 ok, code = self.sanity_checker.schedule_check(
                     prediction=new_schedule,
@@ -474,6 +488,10 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
                             'dialog': ['automatic waiting list update from the system']
                         }
                         yield {'doctor_information': doctor_information, 'result_dict': result_dict, 'original': original}
+                        continue
+
+                    # No slot fits at all: nothing earlier for this entry, which stays on the list
+                    if new_schedule is None:
                         continue
 
                     # Sanity check
@@ -549,7 +567,8 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
             **kwargs: Forwarded to the reasoning-fallback agent; ``callback`` is popped for tool calling.
 
         Returns:
-            dict: Scheduling result (``type`` 'tool' with a schedule, or 'text' clarification).
+            dict: Scheduling result (``type`` 'tool' with a schedule, 'text' clarification, or 'deferred' when no
+                  slot in the booking period fits the request).
 
         Raises:
             AssertionError: Under the `reasoning` strategy, to skip tool calling (caught here).
@@ -592,6 +611,8 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
                     data=prediction['result'],
                     filtered_doctor_information=filtered_doctor_information,
                 )
+                if schedule is None:    # No slot fits the request in the booking period: the booking is deferred
+                    prediction['type'] = 'deferred'
                 prediction['result'] = schedule
             
             ## Dialogue
@@ -652,9 +673,10 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
                 self.scheduling_agent.reset_history(verbose=False)
                 raise SchedulingError(colorstr('red', 'Reasoning fallback failed to produce a valid schedule JSON.'))
 
+            deferred = schedule.get('deferred') is True
             prediction = {
-                'type': 'tool',
-                'result': schedule,
+                'type': 'deferred' if deferred else 'tool',
+                'result': None if deferred else schedule,
                 'raw': None,
                 'token': deepcopy(self.scheduling_agent.client.token_usages),
             }
@@ -714,6 +736,28 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
             return None
         doctor, start = min(candidates, key=lambda c: (str_to_datetime(c[1]), c[0] != preferred_doctor, c[0]))
         return OPFVSchedulingSimulation.postprocessing('tool_calling', {'doctor': [doctor], 'schedule': [start]}, filtered_doctor_information)
+
+
+    def _request_has_slot(self, condition: dict, filtered_doctor_information: dict) -> bool:
+        """
+        Whether a slot in the booking period fits a first-visit request, found as the staff's tools find it: the
+        preferred doctor's earliest (`doctor`), the department's earliest on or after the date asked for (`date`), or
+        the department's earliest (`asap`). A deferral is right only when there is none.
+
+        Args:
+            condition (dict): The request (``preference``, ``preferred_doctor``, ``valid_from``).
+            filtered_doctor_information (dict): The department's doctors and their schedules.
+
+        Returns:
+            bool: True if a slot fits.
+        """
+        if condition['preference'] == 'doctor':
+            candidates = self.rules.physician_filter(filtered_doctor_information, condition['preferred_doctor'])
+        elif condition['preference'] == 'date':
+            candidates = self.rules.date_filter(filtered_doctor_information, condition['valid_from'])
+        else:
+            candidates = self.rules.get_all(filtered_doctor_information)
+        return bool(self.rules.find_earliest_time(candidates)['doctor'])
 
 
     @staticmethod
@@ -930,6 +974,7 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
         # Iterate over multiple preferences if exists
         preference_reject_prob = 0.0 if len(gt_data) <= 1 else self.preference_rejection_prob
         booked_preference = gt_data[0]['preference']
+        deferred = False    # Nothing in the booking period fits the request: nothing is booked, the hospital is to call back
         try:
             for i, gt_patient_condition in enumerate(gt_data):
                 # For the rejection scenario
@@ -994,6 +1039,12 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
                         prediction, staff_token_stats, staff_token_callback
                     )
 
+                    # Nothing in the booking period fits the request: the staff defers the booking
+                    if prediction['type'] == 'deferred':
+                        self._record_staff_turn('scheduling', output)
+                        deferred, pred_schedule = True, None
+                        break
+
                     # A schedule proposal ends this turn; a clarification keeps it going.
                     if prediction['type'] == 'tool':
                         pred_schedule = prediction['result']
@@ -1027,6 +1078,20 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
                     tries += 1
                     if tries > max_inferences:
                         raise TurnLimitReached
+
+                # A deferral is right only when no slot in the booking period fits the request
+                if deferred:
+                    status = not self._request_has_slot(gt_patient_condition, filtered_doctor_information)
+                    status_code = STATUS_CODES['correct'] if status else STATUS_CODES['deferral']
+                    self._closing_patient_turn(
+                        'scheduling',
+                        gt_patient_condition['preference'],
+                        natural_express=natural_express,
+                        closing='deferred',
+                        **merged_patient_kwargs,
+                    )
+                    patient_token_stats = self.patient_agent.client.token_usages
+                    break
 
                 # Record the negotiation outcome on the review (persisted with the booking)
                 review['negotiation_outcome'], review['negotiation_rounds'] = negotiation_outcome, negotiation_round
@@ -1099,8 +1164,28 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
             'status_code': [status_code],
             'dialog': [preprocess_dialog(self.dialog_history['scheduling'])]
         }
+        ## Deferred case: nothing is booked; the record says what was asked and when it was deferred
+        if deferred:
+            result_dict['pred'] = [{
+                'visit_type': 'first_visit',
+                'patient': staff_known_data['patient'],
+                'attending_physician': None,
+                'department': staff_known_data['department'],
+                'date': None,
+                'schedule': None,
+                'patient_intention': staff_known_data['patient_intention'],
+                'preference': gt_patient_condition['preference'],
+                'preferred_doctor': gt_patient_condition.get('preferred_doctor'),
+                'valid_from': gt_patient_condition.get('valid_from'),
+                'test': None,
+                'status': SCHEDULE_STATUS['deferred'],
+                'deferred_at': self.environment.current_time,
+                'negotiation_metrics': review,
+                'last_updated_time': self.environment.current_time,
+            }]
+            result_dict['status'] = [status]
         ## Success case
-        if status:
+        elif status:
             try:
                 pred_doctor_name = list(pred_schedule['schedule'].keys())[0]
                 schedule = pred_schedule['schedule'][pred_doctor_name]
@@ -1318,6 +1403,12 @@ class OPFVSchedulingSimulation(OPSchedulingSimulation):
                 staff_token_stats = self._accumulate_staff_tokens(
                     prediction, staff_token_stats, staff_token_callback
                 )
+
+                # Nothing in the booking period fits: the deferral closes the dialogue, nothing is booked
+                if prediction['type'] == 'deferred':
+                    yield 'Staff', preprocess_utterance(staff_response), None
+                    self._finish_scheduling_turn('scheduling', verbose)
+                    return
 
                 # A schedule proposal ends this negotiation turn; a clarification keeps it going.
                 if prediction['type'] == 'tool':

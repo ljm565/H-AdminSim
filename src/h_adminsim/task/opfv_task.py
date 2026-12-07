@@ -27,6 +27,7 @@ from h_adminsim.utils.common_utils import (
     compare_iso_time,
     init_result_dict,
     preprocess_dialog,
+    resolve_valid_from,
 )
 from h_adminsim.utils.mas_utils import init_task_models
 from h_adminsim.utils.policy_utils import first_visit_patient_records, available_patient_fields
@@ -501,9 +502,27 @@ class OutpatientFirstScheduling(OutpatientTask):
             fhir_integration=self.fhir_integration,
             sanity_checker=self.sanity_checker,
             policies=self.policies,
-            patient_record=self._patient_records_cache.get(patient_name),
+            patient_record=self._patient_record(patient_name, environment),
         )
         return sim_environment
+
+
+    def _patient_record(self, patient_name: Optional[str], environment: "HospitalEnvironment") -> Optional[dict]:
+        """
+        A first-visit patient's record for the policies (see `_load_patient_records`), with the date they ask to start
+        from worked out for this call (see `resolve_valid_from`).
+
+        Args:
+            patient_name (Optional[str]): Patient name.
+            environment (HospitalEnvironment): Hospital environment (its time is the call's).
+
+        Returns:
+            Optional[dict]: The record, or None for an unknown patient.
+        """
+        record = self._patient_records_cache.get(patient_name)
+        if record is not None and record.get('valid_from_offset_days') is not None:
+            record = {**record, 'valid_from': resolve_valid_from(record, environment.current_time)}
+        return record
 
 
     def _get_intake_information(self, gt: dict, agent_results: dict, doctor_information: dict) -> tuple[dict, str, bool]:
@@ -554,7 +573,8 @@ class OutpatientFirstScheduling(OutpatientTask):
                        environment: "HospitalEnvironment",
                        patient_information: Optional[dict] = None) -> None:
         """
-        Book a first-visit prediction: append first-visit consultation slot, then sync the env.
+        Book a first-visit prediction: append first-visit consultation slot, then sync the env. A deferred booking
+        (nothing in the booking period fit) books nothing.
 
         Args:
             status (bool): Whether the scheduling task was successful. If True, FHIR resources may be updated.
@@ -563,6 +583,7 @@ class OutpatientFirstScheduling(OutpatientTask):
             environment (HospitalEnvironment): Hospital environment.
             patient_information (Optional[dict], optional): Patient-related predicted (or GT) information to generate FHIR Patient resources. Defaults to None.
         """
+        status = status and prediction.get('status') != SCHEDULE_STATUS['deferred']
         if status:
             doctor_information[prediction['attending_physician']]['schedule'][prediction['date']].append(prediction['schedule'])
             doctor_information[prediction['attending_physician']]['schedule'][prediction['date']].sort()
@@ -978,7 +999,7 @@ class OutpatientFirstScheduling(OutpatientTask):
                 'department': department if sanity else gt.get('department'),
                 'preference': preference,
                 'preferred_doctor': gt.get('attending_physician') if preference == 'doctor' else "Doesn't matter",
-                'valid_from': gt.get('valid_from') if preference == 'date' else None,
+                'valid_from': resolve_valid_from(gt, environment.current_time) if preference == 'date' else None,
                 'occupation': gt.get('occupation'),
                 'distance': gt.get('distance'),
             } for preference in gt.get('preference')

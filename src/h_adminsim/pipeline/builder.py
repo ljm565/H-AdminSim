@@ -8,6 +8,8 @@ from h_adminsim.agent.supervisor import SupervisorAgent
 from h_adminsim.policy.builder import load_policy_config, pin_policy_config, task_policy_configs
 from h_adminsim.task.opfu_task import OutpatientFollowUpScheduling
 from h_adminsim.task.opfv_task import OutpatientFirstIntake, OutpatientFirstScheduling
+from h_adminsim.tools.agent_data_builder import AgentDataBuilder
+from h_adminsim.utils import colorstr, log
 from h_adminsim.utils.filesys_utils import yaml_save
 from h_adminsim.utils.mas_utils import init_mas_system
 from h_adminsim.utils.policy_utils import check_policy_requirements
@@ -28,17 +30,46 @@ def _uses_vllm(model: str) -> bool:
 
 
 
-def prepare_run(config: Config, task_types: list[str], output_dir: str) -> None:
+def assemble_agent_data(config: Config, output_dir: str) -> None:
     """
-    Prepare a run's output folder: check each scheduling task's policies against the agent data, copy them into the
-    folder (the config then points at the copies), and save the config as ``args.yaml``.
+    Build a run's agent data from the hospitals and patient cohorts the config names (``hospital_data`` and
+    ``cohort_data``, files or folders, see `AgentDataBuilder.pair`) into ``<output_dir>/agent_data`` and point
+    ``agent_test_data`` at it, so the run's workers, a resume and the evaluations read the very data the run used.
+    Building is deterministic, so running a saved ``args.yaml`` again gives the same data. A config with only
+    ``agent_test_data`` runs that prebuilt agent data as it is.
 
     Args:
-        config (Config): Simulation config (as ``config/agent_simulate.yaml``); its policy list is rewritten.
+        config (Config): Simulation config; its ``agent_test_data`` is rewritten.
+        output_dir (str): The run's output folder.
+
+    Raises:
+        KeyError: If the config names neither ``cohort_data`` (with ``hospital_data``) nor ``agent_test_data``.
+    """
+    if config.get('cohort_data') is None:
+        if config.get('agent_test_data') is None:
+            raise KeyError(colorstr("red", "The simulation config must give `hospital_data` and `cohort_data` (or prebuilt `agent_test_data`)."))
+        return
+    agent_data_dir = os.path.join(output_dir, 'agent_data')
+    AgentDataBuilder.build_all(config.hospital_data, config.cohort_data, agent_data_dir)
+    config.agent_test_data = agent_data_dir
+    log(f'Agent data built from {config.hospital_data} and {config.cohort_data} into {agent_data_dir}')
+
+
+
+def prepare_run(config: Config, task_types: list[str], output_dir: str) -> None:
+    """
+    Prepare a run's output folder: build its agent data from the hospitals and cohorts (see `assemble_agent_data`),
+    check each scheduling task's policies against the agent data, copy them into the folder (the config then points
+    at the copies), and save the config as ``args.yaml``.
+
+    Args:
+        config (Config): Simulation config (as ``config/agent_simulate.yaml``); its agent data path and policy lists
+                         are rewritten.
         task_types (list[str]): Task types to run.
         output_dir (str): The run's output folder.
     """
     os.makedirs(output_dir, exist_ok=True)
+    assemble_agent_data(config, output_dir)
     configs = task_policy_configs(config.schedule_task)
     tasks = {'first_visit': 'first_visit_scheduling', 'follow_up_visit': 'follow_up_visit_scheduling'}
     running = [visit_type for visit_type, task in tasks.items() if task in task_types]    # each task uses its own policies
@@ -46,6 +77,30 @@ def prepare_run(config: Config, task_types: list[str], output_dir: str) -> None:
         check_policy_requirements(load_policy_config(configs[visit_type], visit_type), config.agent_test_data, visit_type)
     pin_policy_config(config.schedule_task, output_dir, running)
     yaml_save(os.path.join(output_dir, 'args.yaml'), config)
+
+
+
+def call_interval_minutes(config: Config) -> Optional[tuple[float, float]]:
+    """
+    The minutes between patients' calls the config asks for (``call_interval_minutes``).
+
+    Args:
+        config (Config): Simulation config.
+
+    Returns:
+        Optional[tuple[float, float]]: ``(min, max)``, or None for ``auto`` (the clock moves on at each booking by up
+                                       to the scheduling period divided by the number of patients).
+
+    Raises:
+        ValueError: If the value is neither ``auto`` nor ``{min, max}``.
+    """
+    value = config.call_interval_minutes
+    if value == 'auto':
+        return None
+    try:
+        return float(value.min), float(value.max)
+    except AttributeError as e:
+        raise ValueError(colorstr("red", f"`call_interval_minutes` must be `auto` or {{min, max}}, got {value!r}.")) from e
 
 
 
@@ -84,6 +139,7 @@ def build_simulator(config: Config,
         max_patients=max_patients,
         num_staff=num_staff,
         staff_log_dir=staff_log_dir,
+        call_interval=call_interval_minutes(config),
     )
 
 

@@ -18,6 +18,7 @@ from h_adminsim.utils.common_utils import (
     str_to_datetime,
 )
 from h_adminsim.registry.analysis import ANALYSIS_VERSION, ANALYSIS_RESERVED_RATIOS
+from h_adminsim.registry.variables import SCHEDULE_STATUS
 
 # Protection window a run without capacity protection is measured over (the built-in policy's defaults)
 DEFAULT_WINDOW = {'horizon_days': CapacityProtectionPolicy.horizon_days,
@@ -374,7 +375,9 @@ def _hospital_analysis(result_file: str, source: dict, evaluator: FollowUpVisitE
         'hospital': os.path.basename(result_file).split('_agent_result')[0],
         'bookings': {   # follow-up patients, not their rescheduling / cancellation events
             'rows': sum(1 for gt, _, _ in rows if _is_patient_row(gt)),
-            'booked': sum(1 for gt, fp, st in rows if _is_patient_row(gt) and st is True and isinstance(fp, dict) and 'patient' in fp),
+            'booked': sum(1 for gt, fp, st in rows if _is_patient_row(gt) and st is True and isinstance(fp, dict)
+                          and 'patient' in fp and fp.get('status') != SCHEDULE_STATUS['deferred']),
+            **_deferrals(rows),
         },
         'negotiation': {'stats': stats, 'cohort': encode_non_finite(cohort)},
         'access': evaluator._protection_summary(result_file, window),
@@ -384,6 +387,33 @@ def _hospital_analysis(result_file: str, source: dict, evaluator: FollowUpVisitE
         'devices': device_frontload(preds, source, start_hour, end_hour, time_unit),
         'last_booking_at': last.isoformat() if last else None,
     }
+
+
+
+def _deferrals(rows: list) -> dict:
+    """
+    What the hospital left to call the patients back for: follow-ups with no test booked (deferred), and the tests
+    left out of a follow-up, each put down to the capacity protection when the booking would have placed it without
+    the `follow_up_restrict` policies (its `capacity_protection.unprotected` schedule), else to capacity.
+
+    Args:
+        rows (list): The follow-up result rows, ``(gt, pred, status)``.
+
+    Returns:
+        dict: ``deferred`` (follow-ups), ``deferred_tests`` (tests, the deferred follow-ups' included) and
+              ``deferred_by_cause`` (``{'capacity', 'protection'}`` counts of those tests).
+    """
+    deferred, tests, by_cause = 0, 0, Counter()
+    for gt, fp, status in rows:
+        if not _is_patient_row(gt) or status is not True or not isinstance(fp, dict):
+            continue
+        deferred += fp.get('status') == SCHEDULE_STATUS['deferred']
+        unprotected = ((fp.get('capacity_protection') or {}).get('unprotected') or {}).get('tests') or {}
+        for code in fp.get('deferred_tests') or []:
+            tests += 1
+            by_cause['protection' if code in unprotected else 'capacity'] += 1
+    return {'deferred': deferred, 'deferred_tests': tests,
+            'deferred_by_cause': {'capacity': by_cause['capacity'], 'protection': by_cause['protection']}}
 
 
 

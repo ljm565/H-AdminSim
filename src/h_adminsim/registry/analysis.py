@@ -1,5 +1,5 @@
 # Version of `h_adminsim.tools.run_analysis` output: bumped when its content changes, so saved analyses are made again
-ANALYSIS_VERSION = 2
+ANALYSIS_VERSION = 3
 
 # Ratios a run's reserved slice is measured at (besides its own protection ratio), so a run without capacity
 # protection can stand in for a protected one's baseline

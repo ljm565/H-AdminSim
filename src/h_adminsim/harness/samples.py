@@ -32,7 +32,7 @@ from h_adminsim.registry.policy import POLICY_BUILTIN_METRIC_IDS
 from h_adminsim.utils import log
 from h_adminsim.utils.filesys_utils import get_files, json_load
 from h_adminsim.utils.policy_utils import followup_patient_records, first_visit_patient_records
-from h_adminsim.utils.common_utils import encode_non_finite, decode_non_finite, str_to_datetime
+from h_adminsim.utils.common_utils import encode_non_finite, decode_non_finite, resolve_valid_from, str_to_datetime
 
 
 # Scheduling objective the staff books for each preference (`indifferent` patients get the earliest results)
@@ -291,9 +291,10 @@ def _first_visit_context(data: dict, env: HospitalEnvironment, gt: dict, prefere
             return None
         candidates = rule.physician_filter(doctors, preferred_doctor)
     else:
-        preferred_doctor, valid_from = None, gt.get('valid_from')
+        preferred_doctor, valid_from = None, resolve_valid_from(gt, env.current_time)    # as asked on a call at the start
         if not (isinstance(valid_from, str) and _ISO_DATE.match(valid_from)):
             return None
+        record = {**record, 'valid_from': valid_from}
         candidates = rule.date_filter(doctors, valid_from)
     if not candidates:
         return None

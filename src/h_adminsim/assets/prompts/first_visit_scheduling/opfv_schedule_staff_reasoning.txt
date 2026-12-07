@@ -43,6 +43,7 @@ Each doctor gets a table whose rows are dates and whose cell lists that date's *
 8. Schedule appointments between the patient and the doctor while satisfying the above conditions, following the basic principle of booking sequentially from the earliest available date and time.
 9. If a patient requests rescheduling due to a previous patient’s appointment cancellation, you **must** find and assign the earliest available date and time slot. Since there may be gaps in the schedule, carefully check the doctor’s schedule when assigning. In this case, appending a time slot may not be needed, and the earliest available time slot should be assigned instead.
 10. Even if a rescheduling request has not been made, there may still be cancelled appointments. Since there may be gaps in the schedule, carefully review the doctor’s schedule and assign the appointment to the earliest available date and time slot. In this case, appending a time slot may not be needed, and the earliest available time slot should be assigned instead.
+11. If no free window in the tables satisfies the patient's request (no slot with the preferred doctor, none on or after the requested date, or none at all in the department), do not invent one: answer `{{"deferred": true}}` instead. The hospital will contact the patient when a slot opens.
 
 
 ## Answer format examples:
@@ -53,4 +54,8 @@ Example 1:
 Example 2:
 ```json
 {{"schedule": {{"Dr. Willard Wittmann": {{"date": "2024-12-10", "start": 13, "end": 14.5}}}}}}
+```
+Example 3 (no free window satisfies the request):
+```json
+{{"deferred": true}}
 ```

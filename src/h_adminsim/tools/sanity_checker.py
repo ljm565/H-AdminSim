@@ -259,6 +259,37 @@ class SanityChecker:
         return True, STATUS_CODES['correct']
 
 
+    def test_deferral_check(self,
+                            gt_patient_condition: dict,
+                            test_device_information: dict,
+                            rule: Optional[object] = None) -> tuple[bool, str]:
+        """
+        Grade a follow-up none of whose tests the staff placed (the booking is deferred): right only when the
+        rule-based optimum for the patient's preference places none either.
+
+        Args:
+            gt_patient_condition (dict): Ground truth with ``test``, ``preference`` and optional ``unavailable``.
+            test_device_information (dict): ``HospitalEnvironment.get_test_device_schedule`` output covering the required tests.
+            rule (Optional[object], optional): ``SchedulingRule`` (with the policies' blocked dates); without it the
+                                               deferral is taken as right. Defaults to None.
+
+        Returns:
+            tuple[bool, str]: Whether the deferral was right and its status code.
+        """
+        if rule is None:
+            return True, STATUS_CODES['correct']
+        preference = gt_patient_condition.get('preference')
+        if preference not in ('throughput_max', 'visit_min', 'stay_min'):
+            preference = 'throughput_max'
+        optimal = rule.schedule_tests(
+            preference, test_device_information, [t['code'] for t in gt_patient_condition['test']], 10,
+            unavailable=normalize_unavailable(gt_patient_condition.get('unavailable')),
+        )
+        if optimal['test_schedule']:
+            return False, STATUS_CODES['deferral']
+        return True, STATUS_CODES['correct']
+
+
     def test_schedule_check(self,
                             prediction: Union[str, dict],
                             gt_patient_condition: dict,

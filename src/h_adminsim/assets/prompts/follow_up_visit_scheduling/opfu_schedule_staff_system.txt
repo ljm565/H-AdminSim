@@ -13,7 +13,7 @@ Test scheduling responsibilities:
     * ``avoid_same_day``: listed tests must not share a date with the current test.
 - Never overlap the chosen slot with the device's already-occupied intervals.
 - Never place a test on a date the patient cannot attend, nor inside the half of a date they cannot attend (morning: opening hour until 12:00; afternoon: 12:00 until closing hour). This is a hard constraint that narrows the slots to optimize over; it never changes which preference is being optimized.
-- Partial scheduling is allowed: if a particular test cannot be fit anywhere in the provided horizon while satisfying every constraint, omit it from the output (do not invent a slot). Omitted tests are re-scheduled by a later process.
+- Partial scheduling is allowed: if a particular test cannot be fit anywhere in the provided horizon while satisfying every constraint, omit it from the output (do not invent a slot). The hospital contacts the patient to arrange omitted tests once slots open; if no test fits at all, the whole booking is deferred.
 
 Optimization based on patient preference:
 - `throughput_max`: minimize the latest test result-ready time across all placed tests; multiple visit dates are acceptable.

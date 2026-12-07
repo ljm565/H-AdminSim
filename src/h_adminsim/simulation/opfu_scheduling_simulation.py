@@ -350,6 +350,10 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
                 pred_schedule  = prediction['result']
                 pred_test_schedules = pred_schedule['test_schedule']
 
+                # None of the tests fits the booking period: the booking is deferred
+                if not pred_test_schedules:
+                    return self.TEST_DEFERRAL_REPLY
+
                 # Build a humanized summary of every test slot
                 parts = []
                 for test_info in pred_test_schedules:
@@ -357,13 +361,13 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
                         f"{test_info['name']} on {test_info['date']} from {test_info['start']} to {test_info['end']}"
                     )
 
-                # Notify the patient of any required tests that the agent could not
-                # fit within the simulation window (no deferred booking is attempted).
-                required_test_codes = {t['code'] for t in gt_patient_condition.get('test', [])}
-                unscheduled_tests = {test_info['name'] for test_info in pred_test_schedules if test_info['code'] not in required_test_codes}
+                # Tell the patient which required tests could not fit the booking period: the hospital calls back for them
+                scheduled_codes = {test_info['code'] for test_info in pred_test_schedules}
+                unscheduled_tests = {t['name'] for t in gt_patient_condition.get('test', []) if t['code'] not in scheduled_codes}
                 if unscheduled_tests:
                     parts.append(
-                        f"however, the scheduling for {', '.join(sorted(unscheduled_tests))} test(s) will be arranged later"
+                        f"however, there is no slot left for {', '.join(sorted(unscheduled_tests))} in our current booking "
+                        f"period, so we'll contact you to arrange it as soon as one opens up"
                     )
 
                 fu_slot = pred_schedule['fu_schedule']
@@ -931,6 +935,11 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
                 return {'action': 'schedule_fail', 'new_schedule': None,
                         'status_code': STATUS_CODES['format']}
 
+            # No test fits at all (a deferral): nothing earlier, so the patient waits on the list
+            if isinstance(new_schedule, dict) and new_schedule.get('test_schedule') == []:
+                self.environment.add_waiting_list(idx, True)
+                return {'action': 'waiting_list', 'new_schedule': None, 'status_code': None}
+
             if self.sanity_checker is not None:
                 filtered_test_device_information = self.environment.get_test_device_schedule(
                     test_device_information=test_device_information,
@@ -1010,6 +1019,10 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
                             'dialog': ['automatic waiting list update from the system']
                         }
                         yield {'doctor_information': doctor_information, 'test_device_information': test_device_information, 'result_dict': result_dict, 'original': original}
+                        continue
+
+                    # No test fits at all: nothing earlier for this entry, which stays on the list
+                    if isinstance(new_schedule, dict) and new_schedule.get('test_schedule') == []:
                         continue
 
                     # Sanity check
@@ -1572,6 +1585,7 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
                         and not negotiation_done
                         and prediction['type'] == 'tool'
                         and isinstance(prediction['result'], dict)
+                        and prediction['result'].get('test_schedule')       # nothing to weigh when no test fits (deferred)
                         and prediction['result'].get('preference_type') not in {None, 'throughput_max'}
                         and prediction['result'].get('preference_type') == gt_patient_condition['preference']
                     ):
@@ -1661,11 +1675,13 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
 
                         # A successful test schedule ends the inner dialog loop.
                         elif 'test_schedule' in prediction['result']:
-                            # Wrong-tool guard
+                            # Wrong-tool guard (not when no test fits: every objective then places none, so a deferral
+                            # does not depend on the tool)
                             expected_preference = 'throughput_max' if gt_patient_condition['preference'] == 'indifferent' \
                                 else gt_patient_condition['preference']
                             got_preference = prediction['result'].get('preference_type')
-                            if got_preference is not None and got_preference != expected_preference:
+                            if got_preference is not None and got_preference != expected_preference \
+                                    and prediction['result']['test_schedule']:
                                 raise ToolSelectionError(colorstr('red',
                                     f"Wrong scheduling tool: expected '{expected_preference}' but got '{got_preference}'."))
 
@@ -1700,14 +1716,20 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
                 else:
                     # After a successful negotiation the patient was booked into throughput_max, so judge optimality against that objective (not their original preference).
                     check_condition = {**gt_patient_condition, 'preference': 'throughput_max'} if negotiation_done else gt_patient_condition
-                    status, status_code = self.sanity_checker.test_schedule_check(
-                        prediction=pred_schedule,
-                        gt_patient_condition=check_condition,
-                        test_device_information=filtered_test_device_information,
-                        doctor_information=doctor_information,
-                        environment=self.environment,
-                        rule=self.rules,
-                    )
+                    if isinstance(pred_schedule, dict) and pred_schedule.get('test_schedule') == []:
+                        # No test fits (the booking is deferred): right only when the optimum places none either
+                        status, status_code = self.sanity_checker.test_deferral_check(
+                            check_condition, filtered_test_device_information, rule=self.rules,
+                        )
+                    else:
+                        status, status_code = self.sanity_checker.test_schedule_check(
+                            prediction=pred_schedule,
+                            gt_patient_condition=check_condition,
+                            test_device_information=filtered_test_device_information,
+                            doctor_information=doctor_information,
+                            environment=self.environment,
+                            rule=self.rules,
+                        )
 
                 if not status:
                     break
@@ -1727,7 +1749,7 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
                         'test_scheduling',
                         f"{gt_data[i]['preference']},{gt_data[i]['distance']}",
                         natural_express=natural_express,
-                        closing=self.NEGOTIATION_CLOSINGS[negotiation_outcome],
+                        closing='deferred' if not pred_schedule['test_schedule'] else self.NEGOTIATION_CLOSINGS[negotiation_outcome],
                         **merged_patient_kwargs,
                     )
                     patient_token_stats = self.patient_agent.client.token_usages
@@ -1792,8 +1814,12 @@ class OPFUSchedulingSimulation(OPSchedulingSimulation):
                     'negotiation_metrics': negotiation_metrics,
                     'capacity_protection': protection_record,
                     'restrictions': self._restriction_record([t['code'] for t in gt_data[i]['test']]),
+                    'deferred_tests': [t['code'] for t in gt_data[i]['test']
+                                       if t['code'] not in {item['code'] for item in pred_schedule['test_schedule']}],
                     'last_updated_time': self.environment.current_time
                 }
+                if not pred_schedule['test_schedule']:     # Nothing fits the booking period: nothing is booked
+                    final_schedule.update({'status': SCHEDULE_STATUS['deferred'], 'deferred_at': self.environment.current_time})
                 result_dict['pred'] = [final_schedule]
                 result_dict['status'] = [True]
             except Exception:

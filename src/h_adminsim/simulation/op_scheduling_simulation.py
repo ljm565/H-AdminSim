@@ -67,7 +67,14 @@ class OPSchedulingSimulation(OPSimulation, ABC):
         'satisfied': 'natural_end_phrase',
         'conceded': 'conceded_end_phrase',
         'imposed': 'unsatisfied_end_phrase',
+        'deferred': 'deferred_end_phrase',
     }
+
+    # The staff's reply when nothing in the booking period fits the request (the booking is deferred)
+    DEFERRAL_REPLY = ("I'm sorry, there's no appointment available for your request within our current booking period. "
+                      "We'll contact you as soon as a slot opens up.")
+    TEST_DEFERRAL_REPLY = ("I'm sorry, there's no slot for your tests within our current booking period. "
+                           "We'll contact you to arrange them as soon as slots open up.")
 
     # Per-round wrappers that hand each negotiation agent the current round + the other party's last line
     STAFF_NEGOTIATION_TURN = (
@@ -665,8 +672,9 @@ class OPSchedulingSimulation(OPSimulation, ABC):
             label (str): Short tag shown next to 'Patient' in the log.
             natural_express (bool, optional): Let the patient react in their own words; False closes on the fixed
                                                thank-you without an agent call. Defaults to True.
-            closing (str, optional): How the schedule was settled: `'satisfied'`, `'conceded'` (agreed reluctantly)
-                                     or `'imposed'` (never agreed); picks the closing persona. Defaults to 'satisfied'.
+            closing (str, optional): How the schedule was settled: `'satisfied'`, `'conceded'` (agreed reluctantly),
+                                     `'imposed'` (never agreed) or `'deferred'` (nothing booked, the hospital is to
+                                     contact the patient); picks the closing persona. Defaults to 'satisfied'.
             max_retries (Optional[int], optional): Retry the agent call this many times; None means no retry. Defaults to None.
             **patient_kwargs: Additional keyword arguments forwarded to the patient agent.
 
@@ -674,7 +682,7 @@ class OPSchedulingSimulation(OPSimulation, ABC):
             str: The patient's closing utterance.
 
         Raises:
-            ValueError: If `closing` is not one of `'satisfied'`, `'conceded'`, `'imposed'`.
+            ValueError: If `closing` is not one of `'satisfied'`, `'conceded'`, `'imposed'`, `'deferred'`.
         """
         if closing not in self.CLOSING_PERSONAS:
             raise ValueError(
@@ -739,6 +747,7 @@ class OPSchedulingSimulation(OPSimulation, ABC):
         self.natural_end_phrase = load_prompt('scheduling_common/opfvfu_schedule_patient_satisfied_user.txt')
         self.conceded_end_phrase = load_prompt('scheduling_common/opfvfu_schedule_patient_conceded_user.txt')
         self.unsatisfied_end_phrase = load_prompt('scheduling_common/opfvfu_schedule_patient_unsatisfied_user.txt')
+        self.deferred_end_phrase = load_prompt('scheduling_common/opfvfu_schedule_patient_deferred_user.txt')
         self.patient_evaluation_system_prompt = load_prompt('scheduling_common/opfvfu_schedule_patient_evaluation_system.txt')
         self.patient_schedule_evaluation_phrase = load_prompt('scheduling_common/opfvfu_schedule_patient_evaluation_user.txt')
         self.end_phrase = "Thank you."

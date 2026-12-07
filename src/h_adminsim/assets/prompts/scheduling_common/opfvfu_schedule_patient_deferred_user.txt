@@ -1,0 +1,3 @@
+{schedule}
+The staff could not find an appointment for you within the hospital's current booking period and will contact you when a slot opens. Accept this: do not argue, and do not ask for another time or date.
+Respond in your own voice, in keeping with your personality, in 12 words or fewer.

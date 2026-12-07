@@ -24,7 +24,8 @@ def load_config(config_path: str) -> Config:
 
 def main(args: Namespace) -> None:
     """
-    Synthesize hospital data (optionally sanity-checked and converted to FHIR) and build agent data.
+    Synthesize hospitals (or reuse given ones) and a patient cohort for each (optionally checked and converted to
+    FHIR), and build agent data.
 
     Args:
         args (Namespace): Parsed CLI arguments.
@@ -44,6 +45,7 @@ def main(args: Namespace) -> None:
         build_agent_data=True,
         department_info_path=args.department_info_path,
         symptom_file_path=args.disease_symptom_file_path,
+        hospital_dir=args.hospital_dir,
     )
 
     
@@ -52,7 +54,8 @@ if __name__ == '__main__':
     parser = ArgumentParser()
     parser.add_argument('-c', '--config', type=str, required=True, help='Path to the configuration file')
     parser.add_argument('-t', '--type', type=str, required=True, nargs='+', choices= ['first_visit', 'follow_up_visit'], help='Data type to synthesize')
-    parser.add_argument('--sanity_check', action='store_true', required=False, help='Check whether generated data and Hospital object compatible')
+    parser.add_argument('--sanity_check', action='store_true', required=False, help='Check each patient cohort against its hospital')
+    parser.add_argument('--hospital_dir', type=str, required=False, default=None, help='Hospital folder of an earlier dataset: its hospitals are reused and only new patient cohorts are drawn')
     parser.add_argument('--convert_to_fhir', action='store_true', required=False, help='Whether convert generated data to FHIR or not')
     parser.add_argument('--department_info_path', type=str, required=False, default=None,
         help='Path to the custom department information file. Recommend to use together with --disease_symptom_file_path.')
