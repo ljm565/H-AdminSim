@@ -12,7 +12,6 @@ from h_adminsim.tools.data_converter import DataConverter
 from h_adminsim.tools.agent_data_builder import AgentDataBuilder
 from h_adminsim.tools.synthdat.cohort_synthesizer import CohortSynthesizer
 from h_adminsim.tools.synthdat.hospital_synthesizer import HospitalSynthesizer
-from h_adminsim.tools.load_estimator import demands_from_cohort, estimate_load, log_load_report
 from h_adminsim.utils import Information, colorstr, log
 from h_adminsim.utils.random_utils import random_uuid
 from h_adminsim.utils.filesys_utils import get_files, json_load
@@ -217,12 +216,6 @@ class DataGenerator:
         except Exception:
             log("Cohort synthesis failed.", level="error")
             raise
-
-        # How loaded each hospital's doctors and devices are (the simulation warns again with its own settings)
-        for hospital_path, cohort_path in zip(hospital_paths, cohort_paths):
-            cohort = json_load(cohort_path)
-            log_load_report(estimate_load(json_load(hospital_path), demands_from_cohort(cohort)),
-                            Path(hospital_path).stem, len(cohort['patient']))
 
         # Check each cohort against its hospital
         if sanity_check:

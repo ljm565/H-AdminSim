@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 
 LOAD_WARN = 0.8         # Load from which a resource is warned about: bookings are likely to spill past the simulated days
 LOAD_STRONG = 1.0       # Load from which the demand exceeds the free slots outright
+SIMULATION_START_DAY_BEFORE = 3     # The simulation's default `booking_days_before_simulation`, for loads worked out before a run
 
 
 
@@ -31,7 +32,7 @@ class Demand:
 @dataclass
 class ResourceLoad:
     """A resource's demand against its free slots over the days the simulation books into."""
-    kind: str           # 'department', 'doctor', 'test' or 'calls'
+    kind: str           # 'department', 'doctor', 'test', 'virtual first visit' or 'calls'
     name: str
     demand: float
     capacity: float
@@ -96,6 +97,9 @@ def estimate_load(hospital: dict,
     - doctor: the first visits asking for them and their follow-up consultations (both bound to the doctor);
     - test: follow-ups needing it, over all its devices' slots; with a `protection_ratio` held back for urgent
       patients, the other patients' demand is weighed against the rest;
+    - virtual first visit: the follow-ups whose first visit is not simulated (a follow-up-only run seeds it as a past
+      visit), over their attending doctor's slots on the days before the clock starts (a seed that does not fit there
+      lands later and moves the clock on);
     - calls (with `call_interval`): the time the calls take to come in, over the time from the clock's start to the
       end of the last simulated day (later calls can book nothing in it).
 
@@ -157,6 +161,13 @@ def estimate_load(hospital: dict,
             load = max(load, normal[code] / max(cap * (1 - protection_ratio), 1))
         add('test', code, demand, cap, load, len(test_dates))
 
+    # Seeded first visits: before the clock starts, with the attending doctor
+    seeded = Counter(demand.doctor for demand in demands if not demand.first_visit and demand.tests)
+    for doctor, demand in seeded.items():
+        before = [x for x in capacity.doctor_dates(doctor) if x < first_day]
+        cap = capacity.doctor_capacity(doctor, before)
+        add('virtual first visit', doctor, demand, cap, demand / max(cap, 1), len(before))
+
     # Calls: the time they take to come in
     if call_interval is not None:
         calls = sum(demand.first_visit for demand in demands) + sum(bool(demand.tests) for demand in demands)
@@ -165,6 +176,29 @@ def estimate_load(hospital: dict,
         window = (str_to_datetime(metadata['end_date']) + timedelta(hours=float(metadata['time']['end_hour'])) - start).total_seconds() / 60
         add('calls', f'{calls} calls', span, window, span / max(window, 1), int(window // 1440))
 
+    return sorted(loads, key=lambda r: r.load, reverse=True)
+
+
+
+def cohort_loads(hospital: dict, cohort: dict, start_day_before: float = SIMULATION_START_DAY_BEFORE) -> list[ResourceLoad]:
+    """
+    The loads a cohort puts on its hospital, worked out before any run (a manual check: the simulation reports the
+    loads of what it runs, see `Simulator`): its first visits and follow-ups together, plus the first visits a
+    follow-up-only run would seed in the past (see `estimate_load`).
+
+    Args:
+        hospital (dict): Hospital data.
+        cohort (dict): Patient cohort.
+        start_day_before (float, optional): Days before the start date the clock starts at. Defaults to
+                                            `SIMULATION_START_DAY_BEFORE`.
+
+    Returns:
+        list[ResourceLoad]: Every resource with demand, highest load first.
+    """
+    demands = demands_from_cohort(cohort)
+    loads = estimate_load(hospital, demands, start_day_before)
+    follow_up_only = [Demand(d.doctor, False, tests=d.tests, urgent=d.urgent) for d in demands if d.tests]
+    loads += [r for r in estimate_load(hospital, follow_up_only, start_day_before) if r.kind == 'virtual first visit']
     return sorted(loads, key=lambda r: r.load, reverse=True)
 
 
@@ -188,7 +222,7 @@ def log_load_report(loads: list[ResourceLoad], hospital_name: str, n_patients: i
     """
     Log a hospital's resource loads: the highest ones, then a warning for each resource at `LOAD_WARN` or above
     (bookings are likely to spill past the simulated days) with what would bring it under: more days, fewer
-    patients or, for the calls, a shorter interval.
+    patients, more clinic days before the start for seeded first visits or, for the calls, a shorter interval.
 
     Args:
         loads (list[ResourceLoad]): The loads (see `estimate_load`).
@@ -208,6 +242,15 @@ def log_load_report(loads: list[ResourceLoad], hospital_name: str, n_patients: i
             calls = r.demand / ((call_interval[0] + call_interval[1]) / 2)
             hint = (f'the calls take {r.demand / 1440:.1f} days to come in, the simulation {r.capacity / 1440:.1f}; '
                     f'a mean interval under {r.capacity * LOAD_WARN / calls:.1f} minutes fits them')
+        elif r.kind == 'virtual first visit':
+            if not r.days:
+                fix = 'there is no clinic day before it: `doctor_schedule_extra_days_before` must exceed `booking_days_before_simulation`'
+            elif not math.isfinite(r.load):
+                fix = 'the doctor works none of those days: more of them (`doctor_schedule_extra_days_before`) give the doctor working days there'
+            else:
+                fix = f'about {math.ceil(r.days * r.load / LOAD_WARN) - r.days} more of those days (`doctor_schedule_extra_days_before`) would bring it under {LOAD_WARN}'
+            hint = (f'a follow-up-only run seeds {r.demand:.0f} past first visits in {r.capacity:.0f} free slots over the '
+                    f'{r.days} clinic days before the clock starts, and later seeds move the clock on; {fix}')
         elif not math.isfinite(r.load):
             hint = f'{r.demand:.0f} bookings and no free slot'
         else:

@@ -214,7 +214,7 @@ simulator.run(
 ### 1. Data synthesis
 A dataset holds `hospital/` (each hospital's departments, doctors, tests and test devices, with their fixed schedules), `cohort/` (each hospital's patients, `<hospital>_cohort.json`), `agent_data/` (the two together, ready to simulate) and optionally `fhir_data/`.
 Hospitals and patients are drawn separately, so the number of patients is set directly (`hospital_data.n_patients`): the first-visit patients are split over the departments in proportion to their capacity (free consultation slots), then over each department's doctors at random in the same proportion; a `follow_up_visit.ratio` share of them also need tests (a combination that fits the calendar: the patient's department first, other departments with `cross_department_test_prob`, each test after those it depends on) and a follow-up.
-When the cohorts are drawn, the load of each department, doctor and test (bookings over free slots) is logged, with a warning from 0.8 (bookings are likely to spill past the simulated days) and what would bring it under (more days, fewer patients); the simulation warns again with its own settings.
+How loaded the doctors and devices will be is reported when a simulation starts, with its own settings (see the simulation's load warnings); to check a cohort beforehand, `h_adminsim.tools.load_estimator.cohort_loads(hospital, cohort)` gives each department, doctor and test's load (bookings over free slots) with the default clock, and with follow-ups each doctor's load by the past first visits a follow-up-only run seeds.
 ```python
 from h_adminsim.pipeline import DataGenerator
 
@@ -856,7 +856,7 @@ simulator = Simulator(
 <summary>Clock, load warnings and deferred bookings</summary>
 
 - **Clock.** With `call_interval=(min, max)` (CLI: `call_interval_minutes: {min: , max: }`), the hospital clock moves on by a random gap in that range as each call comes in, and each call is made at its own time; bookings leave the clock as it is. With `None` (`auto`), each booking moves it on by up to the scheduling period divided by the number of patients, as before.
-- **Load warnings.** Before each hospital is simulated, the load of each department, doctor and test by the patients it simulates (with `max_patients`, the protection ratio of a `capacity_protection` policy and, with a call interval, the time the calls take to come in) is logged, warned from 0.8. The number of staff does not change it: it changes only how long the run takes.
+- **Load warnings.** Before each hospital is simulated, the load of each department, doctor and test by the patients it simulates (with `max_patients`, the protection ratio of a `capacity_protection` policy, in a follow-up-only run the past first visits seeded before the clock starts and, with a call interval, the time the calls take to come in) is logged, warned from 0.8. The number of staff does not change it: it changes only how long the run takes.
 - **Deferred bookings.** When nothing in the booking period fits a request, the staff says so and that the hospital will contact the patient: nothing is booked, the record's `status` is `deferred`, and it is graded right only when no slot fitted indeed (else `deferred although a slot was available`). A follow-up books the tests that fit and records the rest in `deferred_tests`; with none, it is deferred as a whole. A deferred first visit drops the patient's follow-up. `run_analysis` counts deferrals, by cause (capacity, or the capacity protection).
 </details>
 <details>
