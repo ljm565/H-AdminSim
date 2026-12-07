@@ -62,7 +62,7 @@ if __name__ == '__main__':
                              'instead of each run\'s own snapshot (e.g. evaluations written after the runs).')
     parser.add_argument('--fu_agent_data_path', type=str, required=False, default=None,
                         help='Agent simulation data folder the follow-up runs used (read by "fu_protection"). '
-                             'Defaults to <results folder>/../agent_data.')
+                             'Defaults to each run\'s own copy (<results folder>/agent_data), else <results folder>/../agent_data.')
 
     # Evaluation types
     parser.add_argument('-t', '--type', type=str, required=True, nargs='+',

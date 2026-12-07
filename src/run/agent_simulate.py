@@ -12,7 +12,7 @@ sys.path.append(os.path.dirname(os.path.abspath(os.path.dirname(__file__))))
 from h_adminsim.pipeline.builder import build_simulator, prepare_run
 from h_adminsim.utils import set_logging, LOGGING_NAME, log
 from h_adminsim.utils.common_utils import replace_none_value
-from h_adminsim.utils.filesys_utils import get_files
+from h_adminsim.utils.filesys_utils import agent_data_files
 
 
 
@@ -64,7 +64,7 @@ def simulate(config: Config, args: Namespace, single_file: Optional[str] = None)
     Args:
         config (Config): Simulation config.
         args (Namespace): Parsed CLI arguments.
-        single_file (Optional[str], optional): Agent data file for this worker; None uses ``config.agent_test_data``. Defaults to None.
+        single_file (Optional[str], optional): Agent data file for this worker; None uses ``config.agent_data``. Defaults to None.
     """
     if args.logging_dir is not None:
         init_worker_logging(args.logging_dir, config.task_model.replace('/', '_'))
@@ -78,7 +78,7 @@ def simulate(config: Config, args: Namespace, single_file: Optional[str] = None)
         staff_log_dir=args.staff_log_dir,
     )
     simulator.run(
-        simulation_data_path=config.agent_test_data if single_file is None else single_file,
+        simulation_data_path=config.agent_data if single_file is None else single_file,
         output_dir=args.output_dir,
         resume=args.resume,
         verbose=args.verbose,
@@ -104,7 +104,7 @@ def main(args: Namespace) -> None:
     args.staff_log_dir = (args.logging_dir or os.path.join(args.output_dir, 'logs')) if args.num_staff > 1 else None
     
     # Multi-processing
-    simulation_data_files = get_files(config.agent_test_data, ext='json')
+    simulation_data_files = agent_data_files(config.agent_data)
     num_workers = min(getattr(args, "num_workers", os.cpu_count() or 1), len(simulation_data_files))
     if num_workers <= 1:
         bridge_patientsim()

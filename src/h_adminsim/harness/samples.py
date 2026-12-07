@@ -30,7 +30,7 @@ from h_adminsim.simulation.opfu_scheduling_simulation import OPFUSchedulingSimul
 from h_adminsim.simulation.opfv_scheduling_simulation import OPFVSchedulingSimulation
 from h_adminsim.registry.policy import POLICY_BUILTIN_METRIC_IDS
 from h_adminsim.utils import log
-from h_adminsim.utils.filesys_utils import get_files, json_load
+from h_adminsim.utils.filesys_utils import agent_data_files, json_load
 from h_adminsim.utils.policy_utils import followup_patient_records, first_visit_patient_records
 from h_adminsim.utils.common_utils import encode_non_finite, decode_non_finite, resolve_valid_from, str_to_datetime
 
@@ -45,15 +45,15 @@ _ISO_DATE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 
 def _agent_data_files(agent_data_path: str) -> list[str]:
     """
-    The agent data JSON files of a file or directory path, sorted.
+    The agent data files of a file or folder path (a folder's ``*_agent.json`` files, see `agent_data_files`).
 
     Args:
-        agent_data_path (str): An agent data JSON file, or a directory of them.
+        agent_data_path (str): An agent data file, or a folder of them (e.g. a dataset's ``data/``).
 
     Returns:
         list[str]: The files.
     """
-    return [agent_data_path] if agent_data_path.endswith('.json') else sorted(get_files(agent_data_path, ext='json'))
+    return agent_data_files(agent_data_path)
 
 
 

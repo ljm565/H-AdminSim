@@ -11,12 +11,11 @@ from h_adminsim.task.opfv_task import OutpatientFirstIntake, OutpatientFirstSche
 from h_adminsim.task.opfu_task import OutpatientFollowUpScheduling
 from h_adminsim.task.fhir_manager import FHIRManager
 from h_adminsim.pipeline import DataGenerator, Simulator, HospitalMAS
-from h_adminsim.policy import pin_policy_config, load_policy_config, task_policy_configs
+from h_adminsim.policy import task_policy_configs
+from h_adminsim.pipeline.builder import prepare_run
 from h_adminsim.utils import log
-from h_adminsim.utils.filesys_utils import yaml_save
 from h_adminsim.utils.mas_utils import init_mas_system
 from h_adminsim.utils.common_utils import replace_none_value
-from h_adminsim.utils.policy_utils import check_policy_requirements
 
 
 
@@ -94,17 +93,10 @@ def main(args: Namespace) -> None:
 
     # Simulation
     output_dir = data_generator.save_dir / 'simulation_results'
-    s_config.agent_test_data = str(data_generator.save_dir / 'agent_data')
-    os.makedirs(output_dir, exist_ok=True)
-    # Each scheduling task's policies: the data must hold every patient field they require, and the policy files are
-    # copied into the run folder (args.yaml and the tasks use the copies)
-    configs = task_policy_configs(s_config.schedule_task)
-    tasks = {'first_visit': 'first_visit_scheduling', 'follow_up_visit': 'follow_up_visit_scheduling'}
-    running = [visit_type for visit_type, t in tasks.items() if t in args.type]
-    for visit_type in running:
-        check_policy_requirements(load_policy_config(configs[visit_type], visit_type), s_config.agent_test_data, visit_type)
-    pin_policy_config(s_config.schedule_task, output_dir, running)
-    yaml_save(os.path.join(output_dir, 'args.yaml'), s_config)
+    s_config.agent_data = [str(path) for path in output.agent_data]
+    # The run keeps a copy of its agent data; each scheduling task's policies are checked against it (the data must
+    # hold every patient field they require) and copied into the run folder (args.yaml and the tasks use the copies)
+    prepare_run(s_config, args.type, str(output_dir))
     
     # Initialize the admin staff multi-agent system (orchestrator + one staff agent per task)
     mas_structure = init_mas_system(
@@ -184,7 +176,7 @@ def main(args: Namespace) -> None:
     
     log('Simulation started!', color=True)
     simulator.run(
-        simulation_data_path=s_config.agent_test_data,
+        simulation_data_path=s_config.agent_data,
         output_dir=output_dir,
         resume=args.resume,
         verbose=args.verbose

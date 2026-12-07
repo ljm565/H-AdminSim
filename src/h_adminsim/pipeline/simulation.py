@@ -17,7 +17,7 @@ from h_adminsim.environment.hospital import HospitalEnvironment
 from h_adminsim.tools.load_estimator import demands_from_agent_data, estimate_load, log_load_report, protection_ratio
 from h_adminsim.registry.variables import SCHEDULE_STATUS, NOSHOW_REBOOK_STATUS
 from h_adminsim.utils import colorstr, log, staff_log_files, staff_scope
-from h_adminsim.utils.filesys_utils import json_load, json_save_fast, get_files
+from h_adminsim.utils.filesys_utils import agent_data_files, json_load, json_save_fast
 from h_adminsim.utils.common_utils import (
     get_iso_time,
     intake_status,
@@ -971,7 +971,7 @@ class Simulator:
 
 
     def run(self,
-            simulation_data_path: str,
+            simulation_data_path: Union[str, list[str]],
             output_dir: str,
             resume: bool = False,
             verbose: bool = False,
@@ -983,7 +983,7 @@ class Simulator:
         continue) and the exception is re-raised.
 
         Args:
-            simulation_data_path (str): Path to a JSON file or directory containing agent simulation input data.
+            simulation_data_path (Union[str, list[str]]): Agent data files or folders (see `agent_data_files`), one hospital per file.
             output_dir (str): Directory to store simulation results.
             resume (bool, optional): Whether to resume a previous simulation if result files exist. Defaults to False.
             verbose (bool, optional): Whether to print detailed logs during task execution. Defaults to False.
@@ -999,8 +999,7 @@ class Simulator:
         self._env_setup(self.random_seed, resume)
         
         # Load agent simulation data
-        is_file = os.path.isfile(simulation_data_path)
-        agent_simulation_data_files = [simulation_data_path] if is_file else get_files(simulation_data_path, ext='json')
+        agent_simulation_data_files = agent_data_files(simulation_data_path)
 
         agent_results, environment, save_path = dict(), None, None
 

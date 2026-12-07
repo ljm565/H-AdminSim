@@ -7,10 +7,12 @@ task_model: gpt-5-nano
 vllm_url: http://localhost:8000   # Used only when using vllm.
 
 # Simulation environment
-# Hospitals and their patient cohorts (files, or folders pairing `<hospital>.json` with `<hospital>_cohort.json`),
-# built into the run's agent data (`<output_dir>/agent_data`); instead of the two, `agent_test_data` runs prebuilt agent data
-hospital_data: hospital_data/primary/hospital
-cohort_data: hospital_data/primary/cohort
+# Agent data to simulate, one hospital per file: a list of files (`<dataset>/data/<hospital>/agent_data/<hospital>_<cohort>_agent.json`)
+# or folders (all their `*_agent.json`, e.g. `<dataset>/data`). Copied into the run (`<output_dir>/agent_data`)
+agent_data:
+  - hospital_data/primary/data/hospital_0/agent_data/hospital_0_cohort_n200_s9999_agent.json
+  - hospital_data/primary/data/hospital_1/agent_data/hospital_1_cohort_n200_s9999_agent.json
+  - hospital_data/primary/data/hospital_2/agent_data/hospital_2_cohort_n200_s9999_agent.json
 fhir_url: http://localhost:8080/fhir
 integration_with_fhir: False
 

@@ -7,7 +7,7 @@ fhir_url: http://localhost:8080/fhir    # Optional: set your FHIR server URL her
 
 # Data configs
 project: ./synthetic_data/
-data_name: hospital_small    # Output: ./synthetic_data/hospital_small/{hospital,cohort,agent_data}
+data_name: hospital_small    # Output: ./synthetic_data/hospital_small/data/<hospital>/{<hospital>.json,cohort/,agent_data/}
 hospital_data:
     hospital_n: 10           # Number of hospitals to synthesize
     n_patients: 300        # First-visit patients drawn for each hospital (split over departments by capacity)

@@ -1,4 +1,5 @@
 import os
+import shutil
 from sconf import Config
 from typing import Optional
 
@@ -8,9 +9,8 @@ from h_adminsim.agent.supervisor import SupervisorAgent
 from h_adminsim.policy.builder import load_policy_config, pin_policy_config, task_policy_configs
 from h_adminsim.task.opfu_task import OutpatientFollowUpScheduling
 from h_adminsim.task.opfv_task import OutpatientFirstIntake, OutpatientFirstScheduling
-from h_adminsim.tools.agent_data_builder import AgentDataBuilder
 from h_adminsim.utils import colorstr, log
-from h_adminsim.utils.filesys_utils import yaml_save
+from h_adminsim.utils.filesys_utils import AGENT_DATA_SUFFIX, agent_data_files, yaml_save
 from h_adminsim.utils.mas_utils import init_mas_system
 from h_adminsim.utils.policy_utils import check_policy_requirements
 
@@ -30,36 +30,60 @@ def _uses_vllm(model: str) -> bool:
 
 
 
-def assemble_agent_data(config: Config, output_dir: str) -> None:
+OLD_AGENT_DATA_KEYS = ('agent_test_data', 'hospital_data', 'cohort_data')
+
+
+
+def snapshot_agent_data(config: Config, output_dir: str) -> None:
     """
-    Build a run's agent data from the hospitals and patient cohorts the config names (``hospital_data`` and
-    ``cohort_data``, files or folders, see `AgentDataBuilder.pair`) into ``<output_dir>/agent_data`` and point
-    ``agent_test_data`` at it, so the run's workers, a resume and the evaluations read the very data the run used.
-    Building is deterministic, so running a saved ``args.yaml`` again gives the same data. A config with only
-    ``agent_test_data`` runs that prebuilt agent data as it is.
+    Copy the agent data the config names (``agent_data``: a file, a folder of ``*_agent.json`` files such as a
+    dataset's ``data/`` or one hospital's ``agent_data/``, or a list of them) into ``<output_dir>/agent_data`` and
+    point ``agent_data`` at the copy (the given value kept in ``agent_data_original``), so the run's workers, a
+    resume and the evaluations read the very data the run used. Run again on its own copy (a resume), nothing changes.
 
     Args:
-        config (Config): Simulation config; its ``agent_test_data`` is rewritten.
+        config (Config): Simulation config; its ``agent_data`` is rewritten.
         output_dir (str): The run's output folder.
 
     Raises:
-        KeyError: If the config names neither ``cohort_data`` (with ``hospital_data``) nor ``agent_test_data``.
+        KeyError: If the config has no ``agent_data``, or still uses the keys it replaced.
+        FileNotFoundError: If a path it names does not exist, or names no agent data file.
+        ValueError: If two of its files have the same name.
     """
-    if config.get('cohort_data') is None:
-        if config.get('agent_test_data') is None:
-            raise KeyError(colorstr("red", "The simulation config must give `hospital_data` and `cohort_data` (or prebuilt `agent_test_data`)."))
-        return
-    agent_data_dir = os.path.join(output_dir, 'agent_data')
-    AgentDataBuilder.build_all(config.hospital_data, config.cohort_data, agent_data_dir)
-    config.agent_test_data = agent_data_dir
-    log(f'Agent data built from {config.hospital_data} and {config.cohort_data} into {agent_data_dir}')
+    old = [key for key in OLD_AGENT_DATA_KEYS if key in config]
+    if old:
+        raise KeyError(colorstr("red", f"{old} are no longer read: list the agent data files or folders under `agent_data` "
+                                       "(e.g. `agent_data: [<dataset>/data/hospital_0/agent_data/hospital_0_<cohort>_agent.json]`)."))
+    files = agent_data_files(config.agent_data)
+    if not files:
+        raise FileNotFoundError(colorstr("red", f"`agent_data` names no agent data file (*{AGENT_DATA_SUFFIX}): {config.agent_data}"))
+    names = [os.path.basename(f) for f in files]
+    repeated = sorted({n for n in names if names.count(n) > 1})
+    if repeated:
+        raise ValueError(colorstr("red", f"`agent_data` names files of the same name, which one run folder cannot hold: {repeated}"))
+
+    snapshot = os.path.join(output_dir, 'agent_data')
+    os.makedirs(snapshot, exist_ok=True)
+    for file in files:
+        target = os.path.join(snapshot, os.path.basename(file))
+        if not (os.path.exists(target) and os.path.samefile(file, target)):
+            shutil.copyfile(file, target)
+    for stale in set(os.listdir(snapshot)) - set(names):
+        if stale.endswith(AGENT_DATA_SUFFIX):
+            os.remove(os.path.join(snapshot, stale))
+
+    given = config.agent_data
+    if not (isinstance(given, (str, os.PathLike)) and os.path.abspath(given) == os.path.abspath(snapshot)):
+        config.agent_data_original = given
+        config.agent_data = snapshot
+    log(f'Agent data of the run: {snapshot} ({len(files)} file(s))')
 
 
 
 def prepare_run(config: Config, task_types: list[str], output_dir: str) -> None:
     """
-    Prepare a run's output folder: build its agent data from the hospitals and cohorts (see `assemble_agent_data`),
-    check each scheduling task's policies against the agent data, copy them into the folder (the config then points
+    Prepare a run's output folder: copy its agent data into it (see `snapshot_agent_data`), check each scheduling
+    task's policies against the agent data, copy them into the folder (the config then points
     at the copies), and save the config as ``args.yaml``.
 
     Args:
@@ -69,12 +93,12 @@ def prepare_run(config: Config, task_types: list[str], output_dir: str) -> None:
         output_dir (str): The run's output folder.
     """
     os.makedirs(output_dir, exist_ok=True)
-    assemble_agent_data(config, output_dir)
+    snapshot_agent_data(config, output_dir)
     configs = task_policy_configs(config.schedule_task)
     tasks = {'first_visit': 'first_visit_scheduling', 'follow_up_visit': 'follow_up_visit_scheduling'}
     running = [visit_type for visit_type, task in tasks.items() if task in task_types]    # each task uses its own policies
     for visit_type in running:
-        check_policy_requirements(load_policy_config(configs[visit_type], visit_type), config.agent_test_data, visit_type)
+        check_policy_requirements(load_policy_config(configs[visit_type], visit_type), config.agent_data, visit_type)
     pin_policy_config(config.schedule_task, output_dir, running)
     yaml_save(os.path.join(output_dir, 'args.yaml'), config)
 
@@ -122,7 +146,7 @@ def build_simulator(config: Config,
         staff_log_dir (Optional[str], optional): Folder for each staff's own log file (see `Simulator`). Defaults to None.
 
     Returns:
-        Simulator: The simulator; run it on ``config.agent_test_data``.
+        Simulator: The simulator; run it on ``config.agent_data``.
     """
     policy_configs = task_policy_configs(config.schedule_task)
     policies = {visit_type: load_policy_config(policy_configs[visit_type], visit_type)

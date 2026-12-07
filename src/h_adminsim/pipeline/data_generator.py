@@ -1,6 +1,5 @@
 import os
 import random
-import shutil
 import numpy as np
 from sconf import Config
 from pathlib import Path
@@ -14,7 +13,7 @@ from h_adminsim.tools.synthdat.cohort_synthesizer import CohortSynthesizer
 from h_adminsim.tools.synthdat.hospital_synthesizer import HospitalSynthesizer
 from h_adminsim.utils import Information, colorstr, log
 from h_adminsim.utils.random_utils import random_uuid
-from h_adminsim.utils.filesys_utils import get_files, json_load
+from h_adminsim.utils.filesys_utils import get_files, json_load, yaml_save
 
 
 
@@ -61,18 +60,19 @@ class DataGenerator:
         self.task = self._task_builder(task)
         self._env_setup(self.config)
         self.fhir_url = self.config.get('fhir_url', None)
-        log(f'Data saving directory: {colorstr(self.task.save_dir)}')
+        self._save_dir = None
 
 
     @property
-    def save_dir(self) -> Path:
+    def save_dir(self) -> Optional[Path]:
         """
-        Root directory of the synthesized outputs (`hospital`, `cohort`, `agent_data`, `fhir_data`).
+        The dataset folder `build` wrote to: ``args.yaml``, ``data/<hospital>/`` (the hospital file, ``cohort/``,
+        ``agent_data/``) and optionally ``fhir_data/``.
 
         Returns:
-            Path: The data saving directory.
+            Optional[Path]: The folder, or None before `build`.
         """
-        return self.task.save_dir
+        return self._save_dir
 
 
     def load_config(self, config: Optional[Union[str, Config]] = None) -> Config:
@@ -112,7 +112,7 @@ class DataGenerator:
 
     def _task_builder(self, task: list[str]) -> Information:
         """
-        Build the synthesizers for the requested tasks (which creates the project directory).
+        Set up the requested tasks and the cohort synthesizer.
         `follow_up_visit` cannot run standalone, so `first_visit` is added automatically when missing.
 
         Args:
@@ -122,8 +122,8 @@ class DataGenerator:
             ValueError: If `task` is empty or contains unknown values.
 
         Returns:
-            Information: The requested `tasks` set, `save_dir`, and the `hospital_synthesizer` and
-                         `cohort_synthesizer` (with follow-ups when requested).
+            Information: The requested `tasks` set, `with_follow_up`, and the `cohort_synthesizer` (the hospital
+                         synthesizer, which creates the dataset folder, is made by `build`).
         """
         task, valid_tasks = list(task), {'first_visit', 'follow_up_visit'}
         unknown = set(task) - valid_tasks
@@ -139,11 +139,9 @@ class DataGenerator:
 
         # Initialize task
         with_follow_up = 'follow_up_visit' in task
-        hospital_synthesizer = HospitalSynthesizer(self.config, with_follow_up=with_follow_up)
         return Information(
             tasks=set(task),
-            save_dir=hospital_synthesizer.save_dir,
-            hospital_synthesizer=hospital_synthesizer,
+            with_follow_up=with_follow_up,
             cohort_synthesizer=CohortSynthesizer(self.config, with_follow_up=with_follow_up),
         )
 
@@ -165,54 +163,59 @@ class DataGenerator:
               build_agent_data: bool = True,
               department_info_path: Optional[str] = None,
               symptom_file_path: Optional[str] = None,
-              hospital_dir: Optional[str] = None) -> Information:
+              dataset_dir: Optional[str] = None) -> Information:
         """
-        Build the complete data pipeline based on the configured task set: the hospitals (or a copy of given ones),
-        a patient cohort for each, then the optional FHIR conversion and agent data.
+        Build the data: a new dataset's hospitals, or the hospitals of `dataset_dir`; then a patient cohort for each
+        (``data/<hospital>/cohort/<name>.json``), the optional FHIR conversion, and each hospital's agent data for
+        that cohort (``data/<hospital>/agent_data/<hospital>_<cohort>_agent.json``).
 
         Args:
             sanity_check (bool, optional): Whether to check each cohort against its hospital (see
                                            `AgentDataBuilder.validate`). Defaults to True.
-            convert_to_fhir (bool, optional): If True, converts data into FHIR resources. Defaults to False.
+            convert_to_fhir (bool, optional): If True, converts data into FHIR resources (with `dataset_dir`, only the
+                                              new cohort's patients). Defaults to False.
             build_agent_data (bool, optional): If True, generates agent simulation data. Defaults to True.
             department_info_path (Optional[str], optional): Path to a file containing department information. If provided, it will be used to load names. 
                                                             Defaults to None.
             symptom_file_path (Optional[str], optional): Path to the symptom file the cohorts draw diseases from. Defaults to None.
-            hospital_dir (Optional[str], optional): A folder of hospitals synthesized before: they are copied into this
-                                                    dataset and only new cohorts are drawn for them. Defaults to None.
+            dataset_dir (Optional[str], optional): A dataset built before: another cohort is drawn for each of its
+                                                   hospitals and added to it (its settings saved as
+                                                   ``args_<cohort>.yaml``); no new dataset is made. Defaults to None.
 
         Returns:
-            Information: ``hospital`` and ``cohort`` (the saved files), ``fhir_data`` (FHIR resources) and
-                         ``agent_data`` (the saved agent data files); each None when not built.
+            Information: ``hospital``, ``cohort`` and ``agent_data`` (the files, in hospital order) and ``fhir_data``
+                         (FHIR resources); each None when not built.
 
         Raises:
-            ValueError: If `hospital_dir` holds no hospital, or none with tests when follow-ups are requested.
+            ValueError: If `dataset_dir` holds no hospital, or none with tests when follow-ups are requested.
         """
         all_resource_list, agent_data_list = None, None
-        with_follow_up = 'follow_up_visit' in self.task.tasks
-        hospital_out = self.task.hospital_synthesizer.hospital_dir
+        cohort_synthesizer = self.task.cohort_synthesizer
 
-        # Hospitals: synthesized, or copied from a dataset made before
+        # Hospitals: a new dataset, or those of a dataset made before
         try:
-            if hospital_dir is None:
-                hospital_paths = self.task.hospital_synthesizer.synthesize(department_info_path)
+            if dataset_dir is None:
+                hospital_synthesizer = HospitalSynthesizer(self.config, with_follow_up=self.task.with_follow_up)
+                self._save_dir = hospital_synthesizer.save_dir
+                log(f'Data saving directory: {colorstr(self._save_dir)}')
+                hospital_paths = hospital_synthesizer.synthesize(department_info_path)
             else:
-                hospital_paths = []
-                for path in sorted(get_files(hospital_dir, ext='.json')):
-                    if with_follow_up and not json_load(path).get('test'):
-                        raise ValueError(colorstr("red", f"{path} has no tests, so it cannot take follow-up patients."))
-                    hospital_paths.append(Path(shutil.copy(path, hospital_out)))
+                self._save_dir = Path(dataset_dir)
+                hospital_paths = sorted(p for p in (self._save_dir / 'data').glob('*/*.json') if p.stem == p.parent.name)
                 if not hospital_paths:
-                    raise ValueError(colorstr("red", f"No hospital file in {hospital_dir}."))
-                log(f"{len(hospital_paths)} hospitals copied from {hospital_dir}", color=True)
+                    raise ValueError(colorstr("red", f"No hospital in {self._save_dir / 'data'} (data/<hospital>/<hospital>.json)."))
+                for path in hospital_paths:
+                    if self.task.with_follow_up and not json_load(path).get('test'):
+                        raise ValueError(colorstr("red", f"{path} has no tests, so it cannot take follow-up patients."))
+                yaml_save(self._save_dir / f'args_{cohort_synthesizer.name}.yaml', self.config)
+                log(f"Adding cohort `{cohort_synthesizer.name}` to the {len(hospital_paths)} hospitals of {self._save_dir}", color=True)
         except Exception:
             log("Hospital synthesis failed.", level="error")
             raise
 
         # Patient cohorts
-        cohort_dir = self.task.save_dir / 'cohort'
         try:
-            cohort_paths = self.task.cohort_synthesizer.synthesize(hospital_paths, cohort_dir, symptom_file_path)
+            cohort_paths = cohort_synthesizer.synthesize(hospital_paths, symptom_file_path)
         except Exception:
             log("Cohort synthesis failed.", level="error")
             raise
@@ -228,13 +231,15 @@ class DataGenerator:
 
         # FHIR conversion
         if convert_to_fhir:
-            converter = DataConverter(hospital_out, cohort_dir)
+            converter = DataConverter(list(zip(hospital_paths, cohort_paths)))
             try:
+                # Another cohort's patients go to their own folder: names may repeat across cohorts
                 all_resource_list = converter(
-                    self.task.save_dir / 'fhir_data', 
-                    sanity_check
+                    self._save_dir / 'fhir_data' if dataset_dir is None else self._save_dir / 'fhir_data' / cohort_synthesizer.name,
+                    sanity_check,
+                    hospital_resources=dataset_dir is None,
                 )
-                log(f"Data FHIR conversion completed successfully", color=True)
+                log("Data FHIR conversion completed successfully", color=True)
             except Exception:
                 log("Data FHIR conversion failed.", level='error')
                 raise
@@ -242,10 +247,9 @@ class DataGenerator:
         # Build data for agent simulation
         if build_agent_data:
             try:
-                agent_data_list = AgentDataBuilder.build_all(
-                    str(hospital_out), str(cohort_dir), str(self.task.save_dir / 'agent_data'), symptom_file_path,
-                )
-                log(f"Agent data generation completed successfully", color=True)
+                agent_data_list = [AgentDataBuilder.build_file(str(h), str(c), symptom_file_path)
+                                   for h, c in zip(hospital_paths, cohort_paths)]
+                log("Agent data generation completed successfully", color=True)
             except Exception:
                 log("Agent data generation failed.", level='error')
                 raise

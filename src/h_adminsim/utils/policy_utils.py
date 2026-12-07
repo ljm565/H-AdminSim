@@ -1,11 +1,11 @@
 from types import MappingProxyType
 from collections.abc import Mapping as MappingABC
-from typing import TYPE_CHECKING, Any, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Iterable, Optional, Union
 
 from h_adminsim.registry.errors import PolicyError
 from h_adminsim.registry.policy import POLICY_RENAMED_HOOKS, POLICY_PATIENT_SYMPTOM_FIELDS, POLICY_FIRST_VISIT_HIDDEN_FIELDS
 from h_adminsim.utils import colorstr
-from h_adminsim.utils.filesys_utils import get_files, json_load
+from h_adminsim.utils.filesys_utils import agent_data_files, json_load
 
 if TYPE_CHECKING:
     from h_adminsim.policy.stack import PolicyStack
@@ -132,7 +132,7 @@ def available_patient_fields(records: Iterable[dict]) -> set:
 
 
 
-def check_policy_requirements(policies: 'PolicyStack', agent_data_path: str, visit_type: Optional[str] = None) -> None:
+def check_policy_requirements(policies: 'PolicyStack', agent_data_path: Union[str, list[str]], visit_type: Optional[str] = None) -> None:
     """
     Check before a run that every agent data file provides the patient fields the policies require: the follow-up
     policies' fields for the follow-up patients, the first-visit policies' for the first-visit ones. Files without
@@ -140,14 +140,14 @@ def check_policy_requirements(policies: 'PolicyStack', agent_data_path: str, vis
 
     Args:
         policies (PolicyStack): The run's policies (of one task).
-        agent_data_path (str): An agent data JSON file, or a directory of them.
+        agent_data_path (Union[str, list[str]]): Agent data files or folders (see `agent_data_files`).
         visit_type (Optional[str], optional): Check only the patients of this visit type (``'first_visit'`` /
                                               ``'follow_up_visit'``); None checks both. Defaults to None.
     """
     if not policies.required_patient_fields:
         return
     
-    files = [agent_data_path] if agent_data_path.endswith('.json') else get_files(agent_data_path, ext='json')
+    files = agent_data_files(agent_data_path)
     for path in files:
         data = json_load(path)
         for kind, records in (('follow_up_visit', followup_patient_records(data)), ('first_visit', first_visit_patient_records(data))):

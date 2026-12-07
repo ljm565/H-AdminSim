@@ -3,7 +3,7 @@ import json
 import orjson
 from pathlib import Path
 from importlib import resources
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Iterable, Optional, Union
 
 from h_adminsim.utils import log
 
@@ -139,6 +139,57 @@ def get_files(path: str, ext: Optional[str] = None) -> list[str]:
                 files.append(os.path.join(root, filename))
     
     return files
+
+
+
+AGENT_DATA_SUFFIX = '_agent.json'
+
+
+
+def agent_data_files(spec: Union[str, os.PathLike, Iterable]) -> list[str]:
+    """
+    The agent data files a path or a list of paths names: a file as it is, a folder's ``*_agent.json`` files at any
+    depth (so a dataset's ``data/`` folder gives every hospital's ``agent_data/`` files), in order.
+
+    Args:
+        spec (Union[str, os.PathLike, Iterable]): A file or folder, or a list of them.
+
+    Returns:
+        list[str]: The files.
+
+    Raises:
+        FileNotFoundError: If a path does not exist.
+    """
+    files = []
+    for entry in ([spec] if isinstance(spec, (str, os.PathLike)) else list(spec)):
+        entry = os.fspath(entry)
+        if os.path.isdir(entry):
+            files += sorted(get_files(entry, ext=AGENT_DATA_SUFFIX))
+        elif os.path.isfile(entry):
+            files.append(entry)
+        else:
+            raise FileNotFoundError(f'No agent data at {entry}')
+    return files
+
+
+
+def result_agent_data(result_file: str, agent_data_path: Optional[str] = None) -> Optional[str]:
+    """
+    The agent data a result file (``<run>/<name>_agent_result.json``) was simulated on: ``<name>_agent.json`` in
+    `agent_data_path`, else in the run's own copy (``<run>/agent_data``), else in its dataset's ``agent_data``
+    folder (runs made before runs kept a copy).
+
+    Args:
+        result_file (str): The result file.
+        agent_data_path (Optional[str], optional): Agent data folder to look in only. Defaults to None.
+
+    Returns:
+        Optional[str]: The file, or None if it is not found.
+    """
+    run_dir = os.path.dirname(os.path.abspath(result_file))
+    name = f"{os.path.basename(result_file).split('_agent_result')[0]}{AGENT_DATA_SUFFIX}"
+    folders = [agent_data_path] if agent_data_path else [os.path.join(run_dir, 'agent_data'), os.path.join(os.path.dirname(run_dir), 'agent_data')]
+    return next((os.path.join(f, name) for f in folders if os.path.isfile(os.path.join(f, name))), None)
 
 
 

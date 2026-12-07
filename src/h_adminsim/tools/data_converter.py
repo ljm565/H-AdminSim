@@ -2,7 +2,6 @@ import os
 from tqdm import tqdm
 from typing import Optional
 
-from h_adminsim.tools.agent_data_builder import AgentDataBuilder
 from h_adminsim.utils import Information, colorstr, log
 from h_adminsim.utils.fhir_utils import (
     get_slot_id,
@@ -26,15 +25,14 @@ from h_adminsim.utils.common_utils import (
 
 
 class DataConverter:
-    def __init__(self, hospital_path: str, cohort_path: str):
+    def __init__(self, pairs: list[tuple[str, str]]):
         """
-        Collect the hospitals to convert and their patient cohorts.
+        Collect the hospitals to convert, each with the patient cohort whose patients to convert.
 
         Args:
-            hospital_path (str): A hospital file or a folder of them.
-            cohort_path (str): A cohort file or a folder of them (see `AgentDataBuilder.pair`).
+            pairs (list[tuple[str, str]]): ``(hospital file, cohort file)`` pairs.
         """
-        self.data_files = AgentDataBuilder.pair(str(hospital_path), str(cohort_path))
+        self.data_files = [(str(hospital), str(cohort)) for hospital, cohort in pairs]
 
 
     @staticmethod
@@ -898,7 +896,8 @@ class DataConverter:
 
     def __call__(self,
                  output_dir: str,
-                 sanity_check: bool = False) -> list[Information]:
+                 sanity_check: bool = False,
+                 hospital_resources: bool = True) -> list[Information]:
         """
         Convert every hospital and its cohort's patients into FHIR resources and save them. No appointment is made:
         patients book theirs in the simulation.
@@ -906,22 +905,30 @@ class DataConverter:
         Args:
             output_dir (str): Directory to save the resources as `.fhir.json` files.
             sanity_check (bool, optional): If True, check the saved files are unique. Defaults to False.
+            hospital_resources (bool, optional): If False, only the patients are converted (another cohort for
+                                                 hospitals converted before). Defaults to True.
 
         Returns:
-            list[Information]: The converted resources (practitioners, roles, devices, services, schedules, slots, patients) per hospital.
+            list[Information]: The converted resources (practitioners, roles, devices, services, schedules, slots,
+                               patients; empty lists for the hospital's when not converted) per hospital.
         """
         os.makedirs(output_dir, exist_ok=True)
         all_resources = list()
-        
+        hospital_converters = (
+            DataConverter.data_to_practitioner,
+            DataConverter.data_to_practitionerrole,
+            DataConverter.data_to_device,
+            DataConverter.data_to_healthcareservice,
+            DataConverter.data_to_schedule,
+            DataConverter.data_to_slot,
+        )
+
         for hospital_file, cohort_file in tqdm(self.data_files, desc='Converting to FHIR data..'):
             data = json_load(hospital_file)
             cohort = json_load(cohort_file)
-            practitioners = DataConverter.data_to_practitioner(data, output_dir, sanity_check)
-            practitionerroles = DataConverter.data_to_practitionerrole(data, output_dir, sanity_check)
-            devices = DataConverter.data_to_device(data, output_dir, sanity_check)
-            healthcareservices = DataConverter.data_to_healthcareservice(data, output_dir, sanity_check)
-            schedules = DataConverter.data_to_schedule(data, output_dir, sanity_check)
-            slots = DataConverter.data_to_slot(data, output_dir, sanity_check)
+            practitioners, practitionerroles, devices, healthcareservices, schedules, slots = (
+                converter(data, output_dir, sanity_check) if hospital_resources else [] for converter in hospital_converters
+            )
             patients = DataConverter.data_to_patient({
                 **data,
                 'patient': {name: [{'department': patient['first_visit']['department'],

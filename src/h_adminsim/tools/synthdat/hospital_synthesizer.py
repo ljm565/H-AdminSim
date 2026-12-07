@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 class HospitalSynthesizer(DataSynthesizer):
     def __init__(self, config: 'Config', with_follow_up: bool = False):
         """
-        Set up a new project directory for hospital synthesis; the hospitals are saved under its ``hospital`` folder.
+        Set up a new project directory for hospital synthesis; each hospital gets a folder under its ``data`` folder.
 
         Args:
             config (Config): Data synthesis config (``hospital_data`` settings).
@@ -33,8 +33,8 @@ class HospitalSynthesizer(DataSynthesizer):
         """
         super().__init__(config)
         self.with_follow_up = with_follow_up
-        self.hospital_dir = self.save_dir / 'hospital'
-        os.makedirs(self.hospital_dir, exist_ok=True)
+        self.data_dir = self.save_dir / 'data'
+        os.makedirs(self.data_dir, exist_ok=True)
         getcontext().prec = 10
 
 
@@ -47,7 +47,8 @@ class HospitalSynthesizer(DataSynthesizer):
             department_info_path (Optional[str], optional): Department info file; the packaged ``department.json`` if None. Defaults to None.
 
         Returns:
-            list[Path]: The saved hospital files, ``hospital/hospital_<i>.json``.
+            list[Path]: The saved hospital files, ``data/hospital_<i>/hospital_<i>.json`` (the folder later holds the
+                        hospital's ``cohort/`` and ``agent_data/`` too).
         """
         paths = []
         hospitals = DataSynthesizer.hospital_list_generator(self._n)
@@ -57,10 +58,12 @@ class HospitalSynthesizer(DataSynthesizer):
             ))
             if self.with_follow_up:
                 data['test'] = HospitalSynthesizer._generate_test_schedule(self.config, data, department_info_path)
-            path = self.hospital_dir / f'hospital_{padded_int(i, len(str(self._n)))}.json'
+            name = f'hospital_{padded_int(i, len(str(self._n)))}'
+            os.makedirs(self.data_dir / name, exist_ok=True)
+            path = self.data_dir / name / f'{name}.json'
             json_save_fast(path, data)
             paths.append(path)
-        log(f"Total {len(paths)} hospitals synthesized. Path: `{self.hospital_dir}`", color=True)
+        log(f"Total {len(paths)} hospitals synthesized. Path: `{self.data_dir}`", color=True)
         return paths
 
 

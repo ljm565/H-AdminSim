@@ -11,7 +11,7 @@ from h_adminsim.registry.policy import POLICY_RENAMED_HOOKS
 from h_adminsim.registry.variables import SCHEDULE_STATUS
 from h_adminsim.utils import log, colorstr
 from h_adminsim.utils.common_utils import decode_non_finite
-from h_adminsim.utils.filesys_utils import get_files, json_load, json_save_fast
+from h_adminsim.utils.filesys_utils import AGENT_DATA_SUFFIX, agent_data_files, get_files, json_load, json_save_fast
 
 
 
@@ -198,15 +198,16 @@ class RunData:
 
 
     @classmethod
-    def load(cls, path: str, agent_data: Optional[str] = None) -> "RunData":
+    def load(cls, path: str, agent_data: Optional[Union[str, list[str]]] = None) -> "RunData":
         """
         Read a run's results directory.
 
         Args:
             path (str): The run's results directory.
-            agent_data (Optional[str], optional): Agent data file or directory the run simulated, for `patients`.
-                                                  Defaults to None (the ``agent_test_data`` of the run's ``args.yaml``
-                                                  when that path exists).
+            agent_data (Optional[Union[str, list[str]]], optional): Agent data the run simulated, for `patients`:
+                                                                    files or folders (see `agent_data_files`).
+                                                                    Defaults to None (the run's own copy, see
+                                                                    `_args_agent_data`).
 
         Raises:
             FileNotFoundError: If no ``*_result.json`` is found under `path`.
@@ -230,14 +231,14 @@ class RunData:
 
         agent_data = agent_data or _args_agent_data(path)
         patients, first_visit_patients, capacity = {}, {}, {}
-        if agent_data and os.path.exists(agent_data):
-            sources = [agent_data] if agent_data.endswith('.json') else sorted(get_files(agent_data, ext='json'))
+        if agent_data:
+            sources = agent_data_files(agent_data)
             hospital = os.path.basename(files[0]).split('_agent_result')[0]
             for source in sources:
                 data = json_load(source)
                 patients.update(followup_patient_records(data))
                 first_visit_patients.update(first_visit_patient_records(data, include_hidden=True))
-                if len(sources) == 1 or os.path.basename(source).split('_agent')[0] == hospital:
+                if len(sources) == 1 or os.path.basename(source)[:-len(AGENT_DATA_SUFFIX)] == hospital:
                     capacity = capacity_table(data, metadata.get('start_hour'), metadata.get('end_hour'))
         return cls(path=path, result_file=files[0], metadata=metadata, records=records, patients=patients,
                    capacity=capacity, first_visit_records=first_visit_records, first_visit_patients=first_visit_patients)
@@ -268,25 +269,30 @@ def capacity_table(agent_data: dict, start_hour: Optional[float] = None, end_hou
 
 
 
-def _args_agent_data(path: str) -> Optional[str]:
+def _args_agent_data(path: str) -> Optional[Union[str, list[str]]]:
     """
-    The agent data a run's ``args.yaml`` names (``agent_test_data``), if that path exists.
+    The agent data a run simulated: its own copy (``<run>/agent_data``), else what its ``args.yaml`` names
+    (``agent_data``, or ``agent_test_data`` in runs made before), if every path of it exists.
 
     Args:
         path (str): The run's results directory.
 
     Returns:
-        Optional[str]: The path, or None.
+        Optional[Union[str, list[str]]]: The path(s), or None.
     """
+    if os.path.isdir(os.path.join(path, 'agent_data')):
+        return os.path.join(path, 'agent_data')
     args_path = os.path.join(path, 'args.yaml')
     if not os.path.isfile(args_path):
         return None
     try:
         with open(args_path) as f:
-            value = (yaml.safe_load(f) or {}).get('agent_test_data')
+            args = yaml.safe_load(f) or {}
     except (OSError, yaml.YAMLError):
         return None
-    return value if isinstance(value, str) and os.path.exists(value) else None
+    value = args.get('agent_data', args.get('agent_test_data'))
+    paths = [value] if isinstance(value, str) else value if isinstance(value, list) else []
+    return value if paths and all(isinstance(p, str) and os.path.exists(p) for p in paths) else None
 
 
 

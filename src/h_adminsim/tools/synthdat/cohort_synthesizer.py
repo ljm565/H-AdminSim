@@ -66,33 +66,48 @@ class CohortSynthesizer:
         self.with_follow_up = with_follow_up
 
 
-    def synthesize(self,
-                   hospital_paths: list[Path],
-                   cohort_dir: Path,
-                   symptom_file_path: Optional[str] = None) -> list[Path]:
+    @property
+    def name(self) -> str:
         """
-        Draw and save a cohort for each hospital, ``<cohort_dir>/<hospital>_cohort.json``. Each hospital's cohort is
-        seeded by ``cohort_seed`` and its position, so the same settings draw the same cohorts.
+        The cohorts' file name, from the patient count and seed: ``cohort_n<n_patients>_s<cohort_seed>``.
+
+        Returns:
+            str: The name (without ``.json``).
+        """
+        return f'cohort_n{self.config.hospital_data.n_patients}_s{self.config.cohort_seed}'
+
+
+    def synthesize(self, hospital_paths: list[Path], symptom_file_path: Optional[str] = None) -> list[Path]:
+        """
+        Draw and save a cohort for each hospital, in the ``cohort`` folder next to the hospital file
+        (``data/<hospital>/cohort/<name>.json``, see `name`). Each hospital's cohort is seeded by ``cohort_seed`` and
+        its position, so the same settings draw the same cohorts.
 
         Args:
             hospital_paths (list[Path]): Hospital files.
-            cohort_dir (Path): Folder to save the cohorts in.
             symptom_file_path (Optional[str], optional): Per-department symptom JSON; the packaged ``symptom.json`` if None. Defaults to None.
 
         Returns:
             list[Path]: The saved cohort files, in the order of `hospital_paths`.
+
+        Raises:
+            FileExistsError: If a hospital already has a cohort of that name (change `n_patients` or `cohort_seed`).
         """
-        os.makedirs(cohort_dir, exist_ok=True)
+        targets = [Path(hospital_path).parent / 'cohort' / f'{self.name}.json' for hospital_path in hospital_paths]
+        taken = [str(t) for t in targets if t.exists()]
+        if taken:
+            raise FileExistsError(f'Cohort {self.name} already exists ({taken[0]}); change `n_patients` or `cohort_seed`, or delete it.')
+
         paths = []
-        for i, hospital_path in tqdm(enumerate(hospital_paths), desc='Synthesizing patient cohorts..', total=len(hospital_paths)):
+        for i, (hospital_path, path) in tqdm(enumerate(zip(hospital_paths, targets)), desc='Synthesizing patient cohorts..', total=len(targets)):
             seed = self.config.cohort_seed + i
             random.seed(seed)
             np.random.seed(seed)
             cohort = self.cohort(json_load(hospital_path), seed, symptom_file_path)
-            path = Path(cohort_dir) / f'{Path(hospital_path).stem}_cohort.json'
+            os.makedirs(path.parent, exist_ok=True)
             json_save_fast(path, cohort)
             paths.append(path)
-        log(f"Total {len(paths)} cohorts synthesized. Path: `{cohort_dir}`", color=True)
+        log(f"Total {len(paths)} cohorts `{self.name}` synthesized.", color=True)
         return paths
 
 

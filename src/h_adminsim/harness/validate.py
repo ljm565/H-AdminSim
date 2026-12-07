@@ -33,7 +33,7 @@ from h_adminsim.harness.prompts import check_negotiation_prompt
 from h_adminsim.harness.code_check import check_code, config_code_issues
 from h_adminsim.harness.samples import sample_contexts, first_visit_sample_contexts, agent_data_digest
 from h_adminsim.utils.common_utils import str_to_datetime
-from h_adminsim.utils.filesys_utils import get_files, json_load
+from h_adminsim.utils.filesys_utils import agent_data_files, json_load
 from h_adminsim.utils.policy_utils import first_visit_patient_records, followup_patient_records, available_patient_fields, thaw
 
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(h_adminsim.__file__))
@@ -48,7 +48,7 @@ def load_patient_records(agent_data_path: str, visit_type: str = 'follow_up_visi
     Patient records (as `ctx.patient` holds them) of every patient of one visit type in the agent data.
 
     Args:
-        agent_data_path (str): An agent data JSON file, or a directory of them.
+        agent_data_path (str): An agent data file, or a folder of them (see `agent_data_files`).
         visit_type (str, optional): ``'follow_up_visit'`` or ``'first_visit'``. Defaults to 'follow_up_visit'.
         include_hidden (bool, optional): For first visits, keep the fields hidden from the first-visit policies
                                          (`POLICY_FIRST_VISIT_HIDDEN_FIELDS`), as evaluations see them. Defaults to False.
@@ -56,7 +56,7 @@ def load_patient_records(agent_data_path: str, visit_type: str = 'follow_up_visi
     Returns:
         list[dict]: The records, one per patient.
     """
-    files = [agent_data_path] if agent_data_path.endswith('.json') else get_files(agent_data_path, ext='json')
+    files = agent_data_files(agent_data_path)
     records = {}
     for path in files:
         data = json_load(path)
@@ -862,7 +862,7 @@ def _smoke_evaluations(stack: PolicyStack, report: Report, run: RunData) -> None
 
 def _first_hospital(agent_data_path: str) -> dict:
     """The agent data of the first hospital (empty without any)."""
-    files = [agent_data_path] if agent_data_path.endswith('.json') else sorted(get_files(agent_data_path, ext='json'))
+    files = agent_data_files(agent_data_path)
     return json_load(files[0]) if files else {}
 
 

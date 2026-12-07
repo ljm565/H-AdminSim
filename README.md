@@ -164,8 +164,8 @@ from h_adminsim.utils.mas_utils import init_mas_system
 
 # 1. Data synthesis (first-visit + follow-up visit)
 data_generator = DataGenerator(task=['first_visit', 'follow_up_visit'])
-data_generator.build(convert_to_fhir=True)
-agent_data_dir = data_generator.save_dir / 'agent_data'
+output = data_generator.build(convert_to_fhir=True)
+agent_data = output.agent_data     # one agent data file per hospital
 output_dir = data_generator.save_dir / 'simulation_results'
 
 # 2. Administrative staff MAS (orchestrator + one staff agent per task)
@@ -198,7 +198,7 @@ task = {
 # 4. Simulation
 simulator = Simulator(task=task)
 simulator.run(
-    simulation_data_path=agent_data_dir,
+    simulation_data_path=agent_data,
     output_dir=output_dir,
     resume=False,
     verbose=True
@@ -212,7 +212,16 @@ simulator.run(
 ---
 ## Components Details ⚙️
 ### 1. Data synthesis
-A dataset holds `hospital/` (each hospital's departments, doctors, tests and test devices, with their fixed schedules), `cohort/` (each hospital's patients, `<hospital>_cohort.json`), `agent_data/` (the two together, ready to simulate) and optionally `fhir_data/`.
+A dataset holds a folder per hospital and optionally `fhir_data/`:
+```
+<project>/<data_name>/
+├── args.yaml                                   # the synthesis config (args_<cohort>.yaml for each cohort added later)
+└── data/
+    └── hospital_0/
+        ├── hospital_0.json                     # departments, doctors, tests and test devices, with their fixed schedules
+        ├── cohort/cohort_n300_s9999.json       # the hospital's patients, named by `n_patients` and `cohort_seed`
+        └── agent_data/hospital_0_cohort_n300_s9999_agent.json   # the two together, ready to simulate
+```
 Hospitals and patients are drawn separately, so the number of patients is set directly (`hospital_data.n_patients`): the first-visit patients are split over the departments in proportion to their capacity (free consultation slots), then over each department's doctors at random in the same proportion; a `follow_up_visit.ratio` share of them also need tests (a combination that fits the calendar: the patient's department first, other departments with `cross_department_test_prob`, each test after those it depends on) and a follow-up.
 How loaded the doctors and devices will be is reported when a simulation starts, with its own settings (see the simulation's load warnings); to check a cohort beforehand, `h_adminsim.tools.load_estimator.cohort_loads(hospital, cohort)` gives each department, doctor and test's load (bookings over free slots) with the default clock, and with follow-ups each doctor's load by the past first visits a follow-up-only run seeds.
 ```python
@@ -246,9 +255,9 @@ data_generator.build(
     symptom_file_path="disease_symptom_pair.json",
 )
 
-# 2.4. Another patient cohort for hospitals synthesized before (e.g. after changing `n_patients` or `cohort_seed`):
-# the hospitals are copied into the new dataset and only the patients are drawn
-data_generator.build(hospital_dir='synthetic_data/hospital_small/hospital')
+# 2.4. Another patient cohort for the hospitals of a dataset synthesized before (after changing `n_patients` or
+# `cohort_seed`): it is added next to each hospital's other cohorts (`cohort/` and `agent_data/`); no new dataset is made
+data_generator.build(dataset_dir='synthetic_data/hospital_small')
 
 # 2.5. When you want to upload the synthesized data to your own FHIR server (optional)
 # Provide your FHIR server URL
@@ -270,7 +279,7 @@ fhir_url: http://localhost:8080/fhir    # Optional: set your FHIR server URL her
 
 # Data configs
 project: ./synthetic_data/
-data_name: hospital_small    # Output: ./synthetic_data/hospital_small/{hospital,cohort,agent_data}
+data_name: hospital_small    # Output: ./synthetic_data/hospital_small/data/<hospital>/{<hospital>.json,cohort/,agent_data/}
 hospital_data:
     hospital_n: 10           # Number of hospitals to synthesize
     n_patients: 300        # First-visit patients drawn for each hospital (split over departments by capacity)
@@ -338,7 +347,7 @@ hospital_data:
 <details>
 <summary>Patient cohort format (to write your own cohort)</summary>
 
-A cohort goes with one hospital file (`<hospital>.json` with `<hospital>_cohort.json`); give your own to a simulation through `cohort_data` (see the simulation config below). Doctors and test codes must be the hospital's, and the file is checked when the agent data is built.
+A cohort goes with one hospital file (`data/<hospital>/cohort/<name>.json` next to `data/<hospital>/<hospital>.json`); to simulate your own, build its agent data with `AgentDataBuilder.build_file(hospital_path, cohort_path)` (saved as `data/<hospital>/agent_data/<hospital>_<name>_agent.json`) and list that file under `agent_data` (see the simulation config below). Doctors and test codes must be the hospital's, and the file is checked when the agent data is built.
 ```json
 {
     "seed": 9999,
@@ -863,10 +872,11 @@ simulator = Simulator(
 <summary>Simulation config (CLI, <code>config/agent_simulate.yaml</code>)</summary>
 
 ```yaml
-# Hospitals and their patient cohorts (files, or folders pairing `<hospital>.json` with `<hospital>_cohort.json`),
-# built into the run's agent data (`<output_dir>/agent_data`); instead of the two, `agent_test_data` runs prebuilt agent data
-hospital_data: synthetic_data/hospital_small/hospital
-cohort_data: synthetic_data/hospital_small/cohort
+# Agent data to simulate, one hospital per file: files, or folders (all their `*_agent.json`, e.g. a dataset's `data/`).
+# The run keeps a copy (`<output_dir>/agent_data`, the given list in `agent_data_original`), which a resume and the evaluations read
+agent_data:
+  - synthetic_data/hospital_small/data/hospital_0/agent_data/hospital_0_cohort_n300_s9999_agent.json
+  - synthetic_data/hospital_small/data/hospital_1/agent_data/hospital_1_cohort_n300_s9999_agent.json
 booking_days_before_simulation: 3
 call_interval_minutes: auto       # or {min: 10, max: 20}
 ```
@@ -876,7 +886,7 @@ call_interval_minutes: auto       # or {min: 10, max: 20}
 ```python
 # Run the initialized simulator
 simulator.run(
-    simulation_data_path='hospital_data/primary/agent_data',
+    simulation_data_path='hospital_data/primary/data',     # agent data files or folders (a folder: all its `*_agent.json`)
     output_dir='hospital_data/primary/simulation_results',
     resume=False,   # If the simulation stopped unexpectedly, set resume=True with the same paths
     verbose=True,
@@ -914,7 +924,7 @@ evaluator = Evaluator(
         'results/hospital_side',
         'results/hospital_side_protection_0.2',
     ],
-    fu_agent_data_path='hospital_data/primary/agent_data',  # Agent data the runs used (for `fu_protection`); default: `<results dir>/../agent_data`
+    fu_agent_data_path='hospital_data/primary/simulation_results/agent_data',  # Agent data the runs used (for `fu_protection`); default: each run's own copy (`<results dir>/agent_data`)
     model_name='gpt-5-mini',
 )
 outputs = evaluator.evaluate(
@@ -948,6 +958,8 @@ All runs must share the same hospital operating hours and time unit.
 | `hospital_data.preference` / `hospital_data.symptom` in the data config | `hospital_data.first_visit.preference` / `hospital_data.first_visit.symptom` |
 | `from h_adminsim import SupervisorAgent` | `from h_adminsim.agent import SupervisorAgent` |
 | `Evaluator(path).evaluate(['task', 'department', 'rounds'])` | `Evaluator(fv_path=path).evaluate(['fv_task', 'fv_department', 'fv_rounds'])` |
+| `agent_test_data: <dataset>/agent_data` in the simulation config | `agent_data: [<agent data files or folders>]` (e.g. `<dataset>/data`); `agent_test_data` is refused |
+| `<dataset>/agent_data/<hospital>_agent.json` | `<dataset>/data/<hospital>/agent_data/<hospital>_<cohort>_agent.json` |
 
 
 &nbsp;

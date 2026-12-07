@@ -41,7 +41,8 @@ class Evaluator:
             fu_protection_paths (Optional[list[str]], optional): Follow-up results directories compared by `fu_protection`,
                                                                  including runs without protection as baselines. Defaults to None.
             fu_agent_data_path (Optional[str], optional): Agent simulation data directory the follow-up runs used, read by `fu_protection`.
-                                                          If None, `<results dir>/../agent_data` is used. Defaults to None.
+                                                          If None, each run's own copy (`<results dir>/agent_data`), else
+                                                          `<results dir>/../agent_data`, is used. Defaults to None.
             fu_custom_paths (Optional[list[str]], optional): Follow-up results directories evaluated by `fu_custom` with the
                                                              user-defined evaluations of each run's policy snapshot. Defaults to None.
             fu_custom_configs (Optional[list[str]], optional): Policy config files whose `evaluations` `fu_custom` runs on every

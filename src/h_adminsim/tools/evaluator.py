@@ -19,7 +19,7 @@ from h_adminsim.utils.common_utils import (
 from h_adminsim.tools.negotiation_metrics import frontload_pairs
 from h_adminsim.utils.policy_utils import run_policies, run_policy_summary
 from h_adminsim.utils.image_preprocess_utils import draw_fail_donut_subplots
-from h_adminsim.utils.filesys_utils import get_files, json_load, json_save_fast
+from h_adminsim.utils.filesys_utils import get_files, json_load, json_save_fast, result_agent_data
 
 
 
@@ -685,7 +685,8 @@ class NegotiationRecordMixin:
             start_hour (float): Opening hour of the operating window.
             end_hour (float): Closing hour of the operating window.
             result_file (str): The run's result file (`<dataset>/<run>/<hospital>_agent_result.json`).
-            agent_data_path (Optional[str], optional): Agent data directory; `<dataset>/agent_data` if None. Defaults to None.
+            agent_data_path (Optional[str], optional): Agent data directory; the run's own (`<run>/agent_data`, else
+                                                       `<dataset>/agent_data`) if None (see `result_agent_data`). Defaults to None.
 
         Returns:
             dict: `{(test_code, date): Decimal free hours}`.
@@ -693,12 +694,9 @@ class NegotiationRecordMixin:
         Raises:
             FileNotFoundError: If the run's hospital data is not found.
         """
-        if agent_data_path is None:
-            agent_data_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(result_file))), 'agent_data')
-        hospital_id = os.path.basename(result_file).split('_agent_result')[0]
-        source = os.path.join(agent_data_path, f'{hospital_id}_agent.json')
-        if not os.path.isfile(source):
-            raise FileNotFoundError(f"No hospital data for {result_file}: {source}")
+        source = result_agent_data(result_file, agent_data_path)
+        if source is None:
+            raise FileNotFoundError(f"No hospital data for {result_file} (in {agent_data_path or 'the run or its dataset'})")
 
         day_hours = Decimal(str(end_hour)) - Decimal(str(start_hour))
         capacity = defaultdict(Decimal)
@@ -733,7 +731,7 @@ class FollowUpVisitEvaluator(NegotiationRecordMixin, Evaluator):
             patient_side_path (Optional[str], optional): Patient-side (τ=∞) results directory (the ΔU baseline). Defaults to None.
             interpolated_paths (Optional[list[str]], optional): Interpolated results directories, in order. Defaults to None.
             protection_paths (Optional[list[str]], optional): Results directories for the capacity protection report. Defaults to None.
-            agent_data_path (Optional[str], optional): Agent data directory for test capacity; each run's `<dataset>/agent_data` if None. Defaults to None.
+            agent_data_path (Optional[str], optional): Agent data directory for test capacity; each run's own if None (see `result_agent_data`). Defaults to None.
 
         Raises:
             ValueError: If neither `hospital_side_path` nor `protection_paths` is given.
@@ -913,12 +911,11 @@ class FollowUpVisitEvaluator(NegotiationRecordMixin, Evaluator):
         Returns:
             dict[str, dict[str, set[int]]]: `{device: {date: vacant segment indices}}` (empty if no hospital data is found).
         """
-        # Every compared run shares the hospital data next to the hospital-side result (`<root>/<run>/<hospital>_agent_result.json`)
+        # Every compared run shares the hospital data of the hospital-side run (`<root>/<run>/<hospital>_agent_result.json`)
         parent = os.path.dirname(os.path.dirname(os.path.abspath(self.hospital_file)))
         hospital_id = os.path.basename(self.hospital_file).split('_agent_result')[0]
-        source = next((c for c in (os.path.join(parent, 'agent_data', f'{hospital_id}_agent.json'),
-                                   os.path.join(parent, 'data', f'{hospital_id}.json'))
-                       if os.path.isfile(c)), None)
+        source = result_agent_data(self.hospital_file) or next(
+            (c for c in (os.path.join(parent, 'data', f'{hospital_id}.json'),) if os.path.isfile(c)), None)
         if source is None:
             return {}
 

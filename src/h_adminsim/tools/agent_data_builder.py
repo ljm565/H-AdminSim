@@ -1,18 +1,16 @@
 import os
 import random
-from tqdm import tqdm
 from pathlib import Path
 from typing import Optional
 
 from h_adminsim.tools.capacity import HospitalCapacity
 from h_adminsim.utils import colorstr, log
 from h_adminsim.utils.random_utils import generate_random_symptom
-from h_adminsim.utils.filesys_utils import json_load, json_save_fast, get_files
+from h_adminsim.utils.filesys_utils import json_load, json_save_fast
 
 FIRST_VISIT_PREFERENCES = ('asap', 'doctor', 'date')
 FOLLOW_UP_PREFERENCES = ('throughput_max', 'visit_min', 'stay_min', 'indifferent')
 PATIENT_FIELDS = ('gender', 'telecom', 'birthDate', 'identifier', 'address', 'occupation', 'distance')
-COHORT_SUFFIX = '_cohort'
 
 
 
@@ -21,7 +19,8 @@ class AgentDataBuilder:
     Agent simulation data from a hospital and its patient cohort: one ``(gt, agent input)`` pair per visit, the
     hospital's ``metadata`` / ``department`` / ``doctor`` / ``test`` alongside.
 
-    A cohort is ``{'seed': int (optional), 'patient': {name: patient}}``; a patient holds ``gender``, ``telecom``,
+    A cohort (``data/<hospital>/cohort/<name>.json``) is ``{'seed': int (optional), 'patient': {name: patient}}``;
+    a patient holds ``gender``, ``telecom``,
     ``birthDate``, ``identifier``, ``address``, ``occupation``, ``distance`` and
 
     - ``first_visit``: ``department``, ``attending_physician`` (a doctor of that department), ``preference`` (ranked
@@ -32,41 +31,6 @@ class AgentDataBuilder:
       it depends on), ``preference`` (ranked ``throughput_max`` / ``visit_min`` / ``stay_min`` / ``indifferent``) and
       ``unavailable`` (or null).
     """
-
-    @staticmethod
-    def pair(hospital_path: str, cohort_path: str) -> list[tuple[str, str]]:
-        """
-        Pair hospital files with their cohorts: two files, or two folders where ``<name>.json`` goes with
-        ``<name>_cohort.json``.
-
-        Args:
-            hospital_path (str): A hospital file or a folder of them.
-            cohort_path (str): A cohort file or a folder of them.
-
-        Returns:
-            list[tuple[str, str]]: ``(hospital file, cohort file)`` pairs, by hospital name.
-
-        Raises:
-            ValueError: If one path is a file and the other a folder, or a hospital has no cohort.
-        """
-        if os.path.isfile(hospital_path) != os.path.isfile(cohort_path):
-            raise ValueError(colorstr("red", f"Give a hospital file with a cohort file, or a hospital folder with a cohort "
-                                             f"folder: {hospital_path}, {cohort_path}"))
-        if os.path.isfile(hospital_path):
-            return [(hospital_path, cohort_path)]
-
-        pairs, missing = [], []
-        for hospital in sorted(get_files(hospital_path, ext='.json')):
-            cohort = os.path.join(cohort_path, f'{Path(hospital).stem}{COHORT_SUFFIX}.json')
-            if os.path.isfile(cohort):
-                pairs.append((hospital, cohort))
-            else:
-                missing.append(os.path.basename(cohort))
-        if missing or not pairs:
-            raise ValueError(colorstr("red", f"No cohort in {cohort_path} for the hospitals of {hospital_path}: "
-                                             f"{missing or 'no hospital file'}"))
-        return pairs
-
 
     @staticmethod
     def validate(hospital: dict, cohort: dict) -> tuple[list[str], list[str]]:
@@ -252,26 +216,21 @@ class AgentDataBuilder:
 
 
     @staticmethod
-    def build_all(hospital_path: str,
-                  cohort_path: str,
-                  output_dir: str,
-                  symptom_file_path: Optional[str] = None) -> list[str]:
+    def build_file(hospital_path: str, cohort_path: str, symptom_file_path: Optional[str] = None) -> str:
         """
-        Build and save the agent simulation data of every hospital and its cohort, ``<output_dir>/<hospital>_agent.json``.
+        Build and save the agent simulation data of a hospital and one of its cohorts, in the ``agent_data`` folder
+        next to the hospital file: ``data/<hospital>/agent_data/<hospital>_<cohort>_agent.json``.
 
         Args:
-            hospital_path (str): A hospital file or a folder of them.
-            cohort_path (str): A cohort file or a folder of them (see `pair`).
-            output_dir (str): Folder for the agent data files.
+            hospital_path (str): Hospital file (``data/<hospital>/<hospital>.json``).
+            cohort_path (str): Cohort file.
             symptom_file_path (Optional[str], optional): Per-department symptom JSON; the packaged ``symptom.json`` if None. Defaults to None.
 
         Returns:
-            list[str]: The saved agent data files.
+            str: The saved agent data file.
         """
-        os.makedirs(output_dir, exist_ok=True)
-        paths = []
-        for hospital, cohort in tqdm(AgentDataBuilder.pair(hospital_path, cohort_path), desc='Building agent data..'):
-            path = os.path.join(output_dir, f'{Path(hospital).stem}_agent.json')
-            AgentDataBuilder.build(json_load(hospital), json_load(cohort), path, symptom_file_path)
-            paths.append(path)
-        return paths
+        folder = os.path.join(os.path.dirname(os.path.abspath(hospital_path)), 'agent_data')
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f'{Path(hospital_path).stem}_{Path(cohort_path).stem}_agent.json')
+        AgentDataBuilder.build(json_load(hospital_path), json_load(cohort_path), path, symptom_file_path)
+        return path
