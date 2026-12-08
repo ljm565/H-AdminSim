@@ -268,7 +268,8 @@ class Simulator:
                 continue
 
             # Drop: all entries cancelled or missed without a new booking, or first-visit was processed but produced
-            # no schedule (error occurred case)
+            # no schedule (a deferred booking; a failed one has a virtual first visit, see `_simulate_patient`, unless
+            # no slot before its call was free)
             if entries or name in processed_first_patients:
                 pending.pop(name)
 
@@ -317,20 +318,25 @@ class Simulator:
     @staticmethod
     def _seed_virtual_first_visit(gt: dict,
                                   agent_simulation_data: dict,
-                                  environment: HospitalEnvironment) -> bool:
+                                  environment: HospitalEnvironment,
+                                  before: Optional[str] = None) -> bool:
         """
-        Seed a synthetic first visit for follow-up-only mode in the earliest free aligned doctor slot, then advance
-        `current_time` past it if needed. No-op if the patient already has a first-visit entry.
+        Seed a synthetic, completed first visit in the attending doctor's earliest free aligned slot: for follow-up-only
+        mode (advancing `current_time` past it if needed), or, with `before`, for a patient whose first visit the staff
+        failed to book (a slot ending by then, the clock left as it is). No-op if the patient already has a first-visit
+        entry.
 
         Args:
             gt (dict): Ground-truth follow-up data (`patient`, `attending_physician`, ...).
             agent_simulation_data (dict): Static simulation data; mutated to mark the chosen slot in `doctor[<name>]['schedule']`.
             environment (HospitalEnvironment): Mutated in-place — appends to `patient_schedules`,
                                                increments `booking_num`, advances `current_time`.
+            before (Optional[str], optional): ISO time the slot must end by; None for any slot up to the end of the
+                                              simulation. Defaults to None.
 
         Returns:
             bool: True if a first-visit is available (existing entry or new seed placed).
-                  False if the doctor's calendar has no free slot in the simulation window — caller should skip this patient.
+                  False if the doctor's calendar has no free slot in the window — caller should skip this patient.
         """
         # Follow-up patients with a prior first visit
         name = gt['patient']
@@ -352,11 +358,15 @@ class Simulator:
         end_dt = str_to_datetime(environment._END_DATE)
         while cur_dt <= end_dt:
             date = cur_dt.strftime('%Y-%m-%d')
+            if before is not None and date > before[:10]:
+                break
             existing = doctor_info['schedule'].get(date, [])
             h = start_hour
             while True:
                 next_h = float(Decimal(str(h)) + Decimal(str(time_unit)))
                 if next_h > end_hour + 1e-9:
+                    break
+                if before is not None and compare_iso_time(get_iso_time(next_h, date=date, utc_offset=environment._utc_offset), before):
                     break
                 slot = [h, next_h]
                 if not any(slot[0] < e[1] - 1e-9 and e[0] < slot[1] - 1e-9 for e in existing):
@@ -370,7 +380,7 @@ class Simulator:
         if past_slot is None:
             log(
                 f"No free slot for virtual first-visit "
-                f"(patient={name}, doctor={doctor}) within simulation window; "
+                f"(patient={name}, doctor={doctor}) {f'ending by {before}' if before else 'within simulation window'}; "
                 f"skipping follow-up scheduling for this patient.",
                 level='warning',
             )
@@ -432,9 +442,9 @@ class Simulator:
             })[0]
             environment.update_fhir({'Patient': fhir_patient, 'Appointment': fhir_appointment})
 
-        # Advance current_time past the virtual first-visit so it is "completed".
+        # Advance current_time past the virtual first-visit so it is "completed" (one placed before a call already is)
         end_iso = get_iso_time(past_slot[-1], date=past_date, utc_offset=environment._utc_offset)
-        if compare_iso_time(end_iso, environment.current_time):
+        if before is None and compare_iso_time(end_iso, environment.current_time):
             new_iso = (str_to_datetime(end_iso) + timedelta(seconds=1)).isoformat(timespec='seconds')
             environment.update_current_time(new_time=new_iso)
         else:
@@ -751,6 +761,15 @@ class Simulator:
             simulated = True
             ran.add(task.name)
             self._merge_result(agent_results, task.name, result)
+
+            # A first visit the staff failed to book: the patient is taken to be sent to the right department and seen
+            # anyway (outside the simulation), so a virtual first visit before this call lets their follow-up go on
+            if task.name == 'first_visit_scheduling' and not result['status'][-1]:
+                follow_up = agent_simulation_data.get('_pending_followups', {}).get(gt['patient'])
+                if follow_up is not None:
+                    with environment.reserve([('doctor', follow_up[0]['attending_physician'])]):
+                        Simulator._seed_virtual_first_visit(follow_up[0], agent_simulation_data, environment,
+                                                            before=environment.current_time)
         return simulated
 
 
