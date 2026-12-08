@@ -249,7 +249,9 @@ data_generator.build()
 data_generator.build(convert_to_fhir=True)
 
 # 2.3. Using Custom Hospital Data
-# (For the expected file format, see the examples below.)
+# (For the expected file format, see the examples below.) Custom files are always checked first
+# (`h_adminsim.tools.custom_data.check_department_info` / `check_symptom_map`): an unusable file stops the build with
+# its problems listed, and the symptom file (or the packaged one) must have diseases of every department of the hospitals.
 data_generator.build(
     department_info_path="department_info.json",
     symptom_file_path="disease_symptom_pair.json",
@@ -259,7 +261,11 @@ data_generator.build(
 # `cohort_seed`): it is added next to each hospital's other cohorts (`cohort/` and `agent_data/`); no new dataset is made
 data_generator.build(dataset_dir='synthetic_data/hospital_small')
 
-# 2.5. When you want to upload the synthesized data to your own FHIR server (optional)
+# 2.5. The hospitals only (CLI: --hospitals_only), to add cohorts later with `dataset_dir` (the same seeds give the
+# same patients as a build with the cohort)
+data_generator.build(cohort=False)
+
+# 2.6. When you want to upload the synthesized data to your own FHIR server (optional)
 # Provide your FHIR server URL
 data_generator.upload_to_fhir(
     fhir_data_dir=data_generator.save_dir / "fhir_data",
@@ -347,7 +353,7 @@ hospital_data:
 <details>
 <summary>Patient cohort format (to write your own cohort)</summary>
 
-A cohort goes with one hospital file (`data/<hospital>/cohort/<name>.json` next to `data/<hospital>/<hospital>.json`); to simulate your own, build its agent data with `AgentDataBuilder.build_file(hospital_path, cohort_path)` (saved as `data/<hospital>/agent_data/<hospital>_<name>_agent.json`) and list that file under `agent_data` (see the simulation config below). Doctors and test codes must be the hospital's, and the file is checked when the agent data is built.
+A cohort goes with one hospital file (`data/<hospital>/cohort/<name>.json` next to `data/<hospital>/<hospital>.json`); to simulate your own, add it with `AgentDataBuilder.add_cohort(hospital_path, cohort, name)`, which checks it against the hospital (`AgentDataBuilder.validate`: unknown doctors or tests, tests before their dependencies, malformed fields or diseases), saves it and builds its agent data (`data/<hospital>/agent_data/<hospital>_<name>_agent.json`); then list that file under `agent_data` (see the simulation config below). A patient without a `symptom` gets a disease of their department drawn from the symptom file (`symptom_file_path`, else the packaged one), which must have that department.
 ```json
 {
     "seed": 9999,

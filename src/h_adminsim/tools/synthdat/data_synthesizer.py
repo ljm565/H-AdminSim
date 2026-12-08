@@ -19,6 +19,7 @@ from h_adminsim.utils.filesys_utils import (
     yaml_save,
     json_load,
     make_project_dir,
+    bundled_department_file,
 )
 from h_adminsim.utils.random_utils import (
     generate_random_prob,
@@ -240,7 +241,7 @@ class DataSynthesizer:
             ValueError: If more departments are requested than the file provides.
         """
         if file_path == None:
-            file_path = str(resources.files("h_adminsim.assets.departments").joinpath("department.json"))
+            file_path = bundled_department_file()
 
         if file_path:
             if variables.DEPARTMENTS is None:

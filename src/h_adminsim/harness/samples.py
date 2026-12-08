@@ -1,5 +1,4 @@
 import os
-import re
 import json
 import time
 import random
@@ -30,6 +29,7 @@ from h_adminsim.simulation.opfu_scheduling_simulation import OPFUSchedulingSimul
 from h_adminsim.simulation.opfv_scheduling_simulation import OPFVSchedulingSimulation
 from h_adminsim.registry.policy import POLICY_BUILTIN_METRIC_IDS
 from h_adminsim.utils import log
+from h_adminsim.utils.validation_utils import is_iso_date
 from h_adminsim.utils.filesys_utils import agent_data_files, json_load
 from h_adminsim.utils.policy_utils import followup_patient_records, first_visit_patient_records
 from h_adminsim.utils.common_utils import encode_non_finite, decode_non_finite, resolve_valid_from, str_to_datetime
@@ -39,7 +39,6 @@ from h_adminsim.utils.common_utils import encode_non_finite, decode_non_finite, 
 _SCHEDULING_MODE = {'visit_min': 'visit_min', 'stay_min': 'stay_min', 'throughput_max': 'throughput_max'}
 _MEMO: dict = {}       # (digest, cache file name) -> samples built in this process
 _DIGESTS: dict = {}    # (file, mtime, size) stamps -> digest
-_ISO_DATE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 
 
 
@@ -292,7 +291,7 @@ def _first_visit_context(data: dict, env: HospitalEnvironment, gt: dict, prefere
         candidates = rule.physician_filter(doctors, preferred_doctor)
     else:
         preferred_doctor, valid_from = None, resolve_valid_from(gt, env.current_time)    # as asked on a call at the start
-        if not (isinstance(valid_from, str) and _ISO_DATE.match(valid_from)):
+        if not is_iso_date(valid_from):
             return None
         record = {**record, 'valid_from': valid_from}
         candidates = rule.date_filter(doctors, valid_from)

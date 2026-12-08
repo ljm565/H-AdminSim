@@ -46,6 +46,7 @@ def main(args: Namespace) -> None:
         department_info_path=args.department_info_path,
         symptom_file_path=args.disease_symptom_file_path,
         dataset_dir=args.dataset_dir,
+        cohort=not args.hospitals_only,
     )
 
     
@@ -56,6 +57,7 @@ if __name__ == '__main__':
     parser.add_argument('-t', '--type', type=str, required=True, nargs='+', choices= ['first_visit', 'follow_up_visit'], help='Data type to synthesize')
     parser.add_argument('--sanity_check', action='store_true', required=False, help='Check each patient cohort against its hospital')
     parser.add_argument('--dataset_dir', type=str, required=False, default=None, help='An earlier dataset (e.g. synthetic_data_v2/tertiary_fvfu): another patient cohort (named by n_patients and cohort_seed) is drawn for each of its hospitals and added to it')
+    parser.add_argument('--hospitals_only', action='store_true', required=False, help='Synthesize the hospitals only (add cohorts later with --dataset_dir)')
     parser.add_argument('--convert_to_fhir', action='store_true', required=False, help='Whether convert generated data to FHIR or not')
     parser.add_argument('--department_info_path', type=str, required=False, default=None,
         help='Path to the custom department information file. Recommend to use together with --disease_symptom_file_path.')

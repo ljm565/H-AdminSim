@@ -9,6 +9,7 @@ from h_adminsim.policy.context import RestrictContext, ReviewContext, FirstVisit
 from h_adminsim.harness.report import summarize_values
 from h_adminsim.harness.samples import sample_contexts, first_visit_sample_contexts
 from h_adminsim.harness.validate import load_patient_records
+from h_adminsim.utils.validation_utils import is_number
 
 _SCALAR = (str, int, float, bool)
 _ISO_DATE = re.compile(r'^\d{4}-\d{2}-\d{2}')
@@ -45,7 +46,7 @@ def _value_counts(values: list, max_values: int) -> dict:
     if len(counts) <= max_values:
         return {'values': {str(k): n for k, n in counts.most_common()}}
     summary = {'distinct': len(counts), 'examples': [str(k) for k in list(counts)[:3]]}
-    if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values) or \
+    if all(is_number(v) for v in values) or \
             all(isinstance(v, str) and _ISO_DATE.match(v) for v in values):
         summary['range'] = [str(min(values)), str(max(values))]
     return summary

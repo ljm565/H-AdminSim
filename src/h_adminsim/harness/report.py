@@ -5,6 +5,7 @@ from typing import Any, Optional
 from dataclasses import dataclass, field
 
 from h_adminsim.registry.harness import HARNESS_ISSUE_LEVELS
+from h_adminsim.utils.validation_utils import is_number
 
 _ANSI = re.compile(r'\x1b\[[0-9;]*m')
 
@@ -35,9 +36,9 @@ def summarize_values(values: list) -> dict:
     Returns:
         dict: ``{'samples', 'distinct'[, 'min', 'median', 'max', 'inf', 'none', 'values']}``.
     """
-    numbers = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    numbers = [v for v in values if is_number(v)]
     finite = sorted(v for v in numbers if math.isfinite(v))
-    others = [v for v in values if v is not None and not (isinstance(v, (int, float)) and not isinstance(v, bool))]
+    others = [v for v in values if not is_number(v, allow_none=True)]
     summary = {'samples': len(values), 'distinct': len({repr(v) for v in values})}
     if finite:
         summary.update(min=round(finite[0], 4), median=round(finite[len(finite) // 2], 4), max=round(finite[-1], 4))

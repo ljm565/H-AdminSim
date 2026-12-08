@@ -11,6 +11,7 @@ from h_adminsim.tools.data_converter import DataConverter
 from h_adminsim.tools.agent_data_builder import AgentDataBuilder
 from h_adminsim.tools.synthdat.cohort_synthesizer import CohortSynthesizer
 from h_adminsim.tools.synthdat.hospital_synthesizer import HospitalSynthesizer
+from h_adminsim.tools.custom_data import check_department_info, check_symptom_map, load_symptom_map
 from h_adminsim.utils import Information, colorstr, log
 from h_adminsim.utils.random_utils import random_uuid
 from h_adminsim.utils.filesys_utils import get_files, json_load, yaml_save
@@ -163,11 +164,14 @@ class DataGenerator:
               build_agent_data: bool = True,
               department_info_path: Optional[str] = None,
               symptom_file_path: Optional[str] = None,
-              dataset_dir: Optional[str] = None) -> Information:
+              dataset_dir: Optional[str] = None,
+              cohort: bool = True) -> Information:
         """
         Build the data: a new dataset's hospitals, or the hospitals of `dataset_dir`; then a patient cohort for each
         (``data/<hospital>/cohort/<name>.json``), the optional FHIR conversion, and each hospital's agent data for
-        that cohort (``data/<hospital>/agent_data/<hospital>_<cohort>_agent.json``).
+        that cohort (``data/<hospital>/agent_data/<hospital>_<cohort>_agent.json``). A custom department info or
+        symptom file is always checked first (see `check_department_info`, `check_symptom_map`): the symptom file
+        (or the packaged one) must hold diseases of every department of the hospitals.
 
         Args:
             sanity_check (bool, optional): Whether to check each cohort against its hospital (see
@@ -175,22 +179,33 @@ class DataGenerator:
             convert_to_fhir (bool, optional): If True, converts data into FHIR resources (with `dataset_dir`, only the
                                               new cohort's patients). Defaults to False.
             build_agent_data (bool, optional): If True, generates agent simulation data. Defaults to True.
-            department_info_path (Optional[str], optional): Path to a file containing department information. If provided, it will be used to load names. 
-                                                            Defaults to None.
-            symptom_file_path (Optional[str], optional): Path to the symptom file the cohorts draw diseases from. Defaults to None.
+            department_info_path (Optional[str], optional): Department info file the hospitals draw departments,
+                                                            specialties and tests from; the packaged
+                                                            ``department.json`` if None. Defaults to None.
+            symptom_file_path (Optional[str], optional): Symptom file the cohorts draw diseases from; the packaged
+                                                         ``symptom.json`` if None. Defaults to None.
             dataset_dir (Optional[str], optional): A dataset built before: another cohort is drawn for each of its
                                                    hospitals and added to it (its settings saved as
                                                    ``args_<cohort>.yaml``); no new dataset is made. Defaults to None.
+            cohort (bool, optional): If False, only the hospitals are synthesized (a dataset to add cohorts to later,
+                                     with `dataset_dir`). Defaults to True.
 
         Returns:
             Information: ``hospital``, ``cohort`` and ``agent_data`` (the files, in hospital order) and ``fhir_data``
                          (FHIR resources); each None when not built.
 
         Raises:
-            ValueError: If `dataset_dir` holds no hospital, or none with tests when follow-ups are requested.
+            ValueError: If `dataset_dir` is given without a cohort, holds no hospital (or none with tests when
+                        follow-ups are requested), or if the department info or symptom file is unusable.
+            FileExistsError: If the hospitals of `dataset_dir` already have a cohort of this name.
         """
-        all_resource_list, agent_data_list = None, None
+        all_resource_list, cohort_paths, agent_data_list = None, None, None
         cohort_synthesizer = self.task.cohort_synthesizer
+        if dataset_dir is not None and not cohort:
+            raise ValueError(colorstr("red", "Adding to a dataset (`dataset_dir`) draws a cohort; `cohort=False` leaves nothing to do."))
+        if department_info_path is not None and dataset_dir is None:
+            errors, warnings = check_department_info(json_load(department_info_path), self.config, self.task.with_follow_up)
+            self._report(department_info_path, errors, warnings)
 
         # Hospitals: a new dataset, or those of a dataset made before
         try:
@@ -207,31 +222,42 @@ class DataGenerator:
                 for path in hospital_paths:
                     if self.task.with_follow_up and not json_load(path).get('test'):
                         raise ValueError(colorstr("red", f"{path} has no tests, so it cannot take follow-up patients."))
-                yaml_save(self._save_dir / f'args_{cohort_synthesizer.name}.yaml', self.config)
-                log(f"Adding cohort `{cohort_synthesizer.name}` to the {len(hospital_paths)} hospitals of {self._save_dir}", color=True)
+                taken = [str(p.parent / 'cohort' / f'{cohort_synthesizer.name}.json') for p in hospital_paths
+                         if (p.parent / 'cohort' / f'{cohort_synthesizer.name}.json').exists()]
+                if taken:
+                    raise FileExistsError(f'Cohort {cohort_synthesizer.name} already exists ({taken[0]}); change `n_patients` or `cohort_seed`.')
         except Exception:
             log("Hospital synthesis failed.", level="error")
             raise
 
-        # Patient cohorts
-        try:
-            cohort_paths = cohort_synthesizer.synthesize(hospital_paths, symptom_file_path)
-        except Exception:
-            log("Cohort synthesis failed.", level="error")
-            raise
+        if cohort:
+            # The diseases patients are drawn from must cover every department of the hospitals
+            departments = {d for path in hospital_paths for d in json_load(path)['department']}
+            errors, warnings = check_symptom_map(load_symptom_map(symptom_file_path), departments)
+            self._report(symptom_file_path or 'the packaged symptom.json', errors, warnings)
+            if dataset_dir is not None:
+                yaml_save(self._save_dir / f'args_{cohort_synthesizer.name}.yaml', self.config)
+                log(f"Adding cohort `{cohort_synthesizer.name}` to the {len(hospital_paths)} hospitals of {self._save_dir}", color=True)
 
-        # Check each cohort against its hospital
-        if sanity_check:
-            for hospital_path, cohort_path in zip(hospital_paths, cohort_paths):
-                errors, warnings = AgentDataBuilder.validate(json_load(hospital_path), json_load(cohort_path))
-                if errors:
-                    raise ValueError(colorstr("red", f"{cohort_path}: {errors[:10]}"))
-                for warning in warnings:
-                    log(f"{cohort_path.name}: {warning}", level='warning')
+            # Patient cohorts
+            try:
+                cohort_paths = cohort_synthesizer.synthesize(hospital_paths, symptom_file_path)
+            except Exception:
+                log("Cohort synthesis failed.", level="error")
+                raise
+
+            # Check each cohort against its hospital
+            if sanity_check:
+                for hospital_path, cohort_path in zip(hospital_paths, cohort_paths):
+                    errors, warnings = AgentDataBuilder.validate(json_load(hospital_path), json_load(cohort_path), symptom_file_path)
+                    if errors:
+                        raise ValueError(colorstr("red", f"{cohort_path}: {errors[:10]}"))
+                    for warning in warnings:
+                        log(f"{cohort_path.name}: {warning}", level='warning')
 
         # FHIR conversion
         if convert_to_fhir:
-            converter = DataConverter(list(zip(hospital_paths, cohort_paths)))
+            converter = DataConverter(list(zip(hospital_paths, cohort_paths or [None] * len(hospital_paths))))
             try:
                 # Another cohort's patients go to their own folder: names may repeat across cohorts
                 all_resource_list = converter(
@@ -245,7 +271,7 @@ class DataGenerator:
                 raise
 
         # Build data for agent simulation
-        if build_agent_data:
+        if build_agent_data and cohort:
             try:
                 agent_data_list = [AgentDataBuilder.build_file(str(h), str(c), symptom_file_path)
                                    for h, c in zip(hospital_paths, cohort_paths)]
@@ -260,6 +286,27 @@ class DataGenerator:
             fhir_data=all_resource_list,
             agent_data=agent_data_list,
         )
+
+
+    @staticmethod
+    def _report(source: str, errors: list[str], warnings: list[str]) -> None:
+        """
+        Log a custom file's warnings, or stop on its errors.
+
+        Args:
+            source (str): The file checked.
+            errors (list[str]): Its errors.
+            warnings (list[str]): Its warnings.
+
+        Raises:
+            ValueError: If there is any error.
+        """
+        if errors:
+            listed = '\n'.join(f'  - {e}' for e in errors[:20])
+            more = f'\n  ... and {len(errors) - 20} more' if len(errors) > 20 else ''
+            raise ValueError(colorstr("red", f"{source} cannot be used ({len(errors)} problem(s)):\n{listed}{more}"))
+        for warning in warnings:
+            log(f'{source}: {warning}', level='warning')
 
 
     def upload_to_fhir(self,

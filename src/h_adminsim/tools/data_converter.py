@@ -23,16 +23,16 @@ from h_adminsim.utils.common_utils import (
 
 
 
-
 class DataConverter:
-    def __init__(self, pairs: list[tuple[str, str]]):
+    def __init__(self, pairs: list[tuple[str, Optional[str]]]):
         """
         Collect the hospitals to convert, each with the patient cohort whose patients to convert.
 
         Args:
-            pairs (list[tuple[str, str]]): ``(hospital file, cohort file)`` pairs.
+            pairs (list[tuple[str, Optional[str]]]): ``(hospital file, cohort file)`` pairs; a None cohort converts
+                                                     no patient.
         """
-        self.data_files = [(str(hospital), str(cohort)) for hospital, cohort in pairs]
+        self.data_files = [(str(hospital), str(cohort) if cohort is not None else None) for hospital, cohort in pairs]
 
 
     @staticmethod
@@ -925,7 +925,7 @@ class DataConverter:
 
         for hospital_file, cohort_file in tqdm(self.data_files, desc='Converting to FHIR data..'):
             data = json_load(hospital_file)
-            cohort = json_load(cohort_file)
+            cohort = json_load(cohort_file) if cohort_file is not None else {'patient': {}}
             practitioners, practitionerroles, devices, healthcareservices, schedules, slots = (
                 converter(data, output_dir, sanity_check) if hospital_resources else [] for converter in hospital_converters
             )

@@ -4,7 +4,6 @@ import random
 from tqdm import tqdm
 from pathlib import Path
 from copy import deepcopy
-from importlib import resources
 from decimal import Decimal, getcontext
 from typing import Optional, TYPE_CHECKING
 
@@ -12,9 +11,9 @@ from h_adminsim.registry import variables
 from h_adminsim.task.schedule_assign import ScheduleAssigner
 from h_adminsim.tools.synthdat.data_synthesizer import DataSynthesizer
 from h_adminsim.utils import log, colorstr
-from h_adminsim.utils.common_utils import generate_date_range, padded_int, to_dict
-from h_adminsim.utils.filesys_utils import json_load, json_save_fast
 from h_adminsim.utils.random_utils import generate_random_prob
+from h_adminsim.utils.common_utils import generate_date_range, padded_int, to_dict
+from h_adminsim.utils.filesys_utils import bundled_department_file, json_load, json_save_fast
 
 if TYPE_CHECKING:
     from sconf import Config
@@ -174,7 +173,7 @@ class HospitalSynthesizer(DataSynthesizer):
             list[dict]: The selected test dicts.
         """
         if file_path == None:
-            file_path = str(resources.files("h_adminsim.assets.departments").joinpath("department.json"))
+            file_path = bundled_department_file()
         
         if variables.DEPARTMENT_TESTS is None:
             department_data = json_load(file_path)['specialty']

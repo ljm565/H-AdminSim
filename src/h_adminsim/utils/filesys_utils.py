@@ -51,6 +51,28 @@ def bundled_prompt(name: str) -> str:
 
 
 
+def bundled_department_file() -> str:
+    """
+    Path of the department info file shipped with H-AdminSim (departments, specialties and tests hospitals draw).
+
+    Returns:
+        str: ``h_adminsim/assets/departments/department.json``.
+    """
+    return str(resources.files('h_adminsim.assets.departments').joinpath('department.json'))
+
+
+
+def bundled_symptom_file() -> str:
+    """
+    Path of the symptom file shipped with H-AdminSim (each department's diseases and their symptoms).
+
+    Returns:
+        str: ``h_adminsim/assets/departments/symptom.json``.
+    """
+    return str(resources.files('h_adminsim.assets.departments').joinpath('symptom.json'))
+
+
+
 def json_load(path: str) -> Any:
     """
     Load and parse a JSON file.

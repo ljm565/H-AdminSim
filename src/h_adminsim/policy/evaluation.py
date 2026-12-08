@@ -10,6 +10,7 @@ from h_adminsim.registry.errors import PolicyError
 from h_adminsim.registry.policy import POLICY_RENAMED_HOOKS
 from h_adminsim.registry.variables import SCHEDULE_STATUS
 from h_adminsim.utils import log, colorstr
+from h_adminsim.utils.validation_utils import is_number
 from h_adminsim.utils.common_utils import decode_non_finite
 from h_adminsim.utils.filesys_utils import AGENT_DATA_SUFFIX, agent_data_files, get_files, json_load, json_save_fast
 
@@ -297,11 +298,6 @@ def _args_agent_data(path: str) -> Optional[Union[str, list[str]]]:
 
 
 
-def _is_number(value) -> bool:
-    return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool))
-
-
-
 def evaluation_value_kind(value) -> str:
     """
     How one value of an evaluation result is shown when runs are compared (see `Evaluation`).
@@ -314,16 +310,16 @@ def evaluation_value_kind(value) -> str:
              ``'distribution'`` (a list of numbers), ``'records'`` (a non-empty list of {field: number / str / bool}),
              or ``'other'`` (anything else, shown as raw JSON).
     """
-    if _is_number(value):
+    if is_number(value, allow_none=True):
         return 'number'
     if isinstance(value, (str, bool)):
         return 'text'
     if isinstance(value, dict):
-        return 'categories' if all(isinstance(k, str) and _is_number(v) for k, v in value.items()) else 'other'
+        return 'categories' if all(isinstance(k, str) and is_number(v, allow_none=True) for k, v in value.items()) else 'other'
     if isinstance(value, (list, tuple)):
-        if all(_is_number(v) for v in value):
+        if all(is_number(v, allow_none=True) for v in value):
             return 'distribution'
-        if all(isinstance(r, dict) and all(isinstance(k, str) and (_is_number(v) or isinstance(v, (str, bool)))
+        if all(isinstance(r, dict) and all(isinstance(k, str) and (is_number(v, allow_none=True) or isinstance(v, (str, bool)))
                                            for k, v in r.items()) for r in value):
             return 'records'
     return 'other'

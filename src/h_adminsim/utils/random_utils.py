@@ -6,8 +6,8 @@ from datetime import datetime, timedelta
 
 from h_adminsim.registry import variables
 from h_adminsim.utils import log, colorstr
-from h_adminsim.utils.filesys_utils import txt_load, json_load
 from h_adminsim.utils.common_utils import str_to_datetime, datetime_to_str
+from h_adminsim.utils.filesys_utils import bundled_department_file, bundled_symptom_file, txt_load, json_load
 
 
 
@@ -164,7 +164,7 @@ def generate_random_symptom(department: str,
         Union[dict, str]: ``{'disease', 'symptom', ...}``, or ``"{PLACEHOLDER}"`` if the department is unknown.
     """
     if symptom_file_path == None:
-        symptom_file_path = str(resources.files("h_adminsim.assets.departments").joinpath("symptom.json"))
+        symptom_file_path = bundled_symptom_file()
 
     if variables.SYMPTOM_MAP is None:
         variables.SYMPTOM_MAP = json_load(symptom_file_path)
@@ -329,7 +329,7 @@ def generate_random_specialty(department: str,
         tuple[str, str]: ``(specialty, code)`` with code ``'<department code>-<index>'``, or ``('{PLACEHOLDER}', '{PLACEHOLDER}')`` if unknown.
     """
     if specialty_path == None:
-        specialty_path = str(resources.files("h_adminsim.assets.departments").joinpath("department.json"))
+        specialty_path = bundled_department_file()
 
     if variables.SPECIALTIES is None:
         department_data = json_load(specialty_path)['specialty']

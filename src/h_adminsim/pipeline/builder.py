@@ -12,6 +12,7 @@ from h_adminsim.task.opfv_task import OutpatientFirstIntake, OutpatientFirstSche
 from h_adminsim.utils import colorstr, log
 from h_adminsim.utils.filesys_utils import AGENT_DATA_SUFFIX, agent_data_files, yaml_save
 from h_adminsim.utils.mas_utils import init_mas_system
+from h_adminsim.utils.validation_utils import is_integer
 from h_adminsim.utils.policy_utils import check_policy_requirements
 
 
@@ -53,7 +54,7 @@ def agent_data_entries(config: Config) -> list[tuple[str, int]]:
     entries = []
     for entry in value if isinstance(value, list) and value else [value]:
         valid = isinstance(entry, dict) and set(entry) == {'path', 'num_staff'} and isinstance(entry['path'], str) \
-            and isinstance(entry['num_staff'], int) and not isinstance(entry['num_staff'], bool) and entry['num_staff'] >= 1
+            and is_integer(entry['num_staff']) and entry['num_staff'] >= 1
         if not valid:
             raise ValueError(colorstr("red", f"`agent_data` must list {{path, num_staff}} entries (num_staff a positive "
                                              f"integer), e.g. `agent_data: [{AGENT_DATA_EXAMPLE}]`; got {entry!r}."))
